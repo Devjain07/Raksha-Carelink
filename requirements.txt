@@ -1,0 +1,1 @@
+# RakshaCareLink runs cleanly on Python 3.10+ standard library only (zero external pip dependencies required).

@@ -1,0 +1,723 @@
+"""OWASP-hardened HTTP REST API with WAF, CSRF, Rate Limiting, Caller/APK Guard, Maternal Routing, ACK/NACK & Vitals."""
+
+from __future__ import annotations
+
+import json
+import mimetypes
+import os
+import re
+import secrets
+from http import HTTPStatus
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+from .db import Database, get_database_for_space, sanitize_space_id
+from .engines import (
+    build_fhir_r4_bundle,
+    build_referral_payload,
+    build_sos_sms_payload,
+    classify_scam_input,
+    compute_adherence_traffic_light,
+    compute_referral_metrics,
+    decode_sms_token,
+    evaluate_recovery_vital,
+    inspect_caller_or_apk,
+    parse_discharge_summary,
+    recommend_hospital,
+)
+from .knowledge_base import NATIONAL_HELPLINES, OFFLINE_FIRST_AID, SENIOR_SCAM_QUIZ
+from .qr_gen import generate_qr_svg
+from .security import (
+    CSRFManager,
+    SlidingWindowRateLimiter,
+    WAFEngine,
+    WAF_SIGNATURES,
+    build_security_headers,
+)
+
+PUBLIC_DIR = Path(__file__).resolve().parent.parent / "public"
+
+mimetypes.add_type("application/manifest+json", ".webmanifest")
+mimetypes.add_type("application/javascript", ".js")
+
+
+_SERVERLESS_STATE: dict[str, Any] = {}
+
+
+def _get_serverless_state() -> dict[str, Any]:
+    if not _SERVERLESS_STATE:
+        _SERVERLESS_STATE["db"] = Database()
+        _SERVERLESS_STATE["public_dir"] = PUBLIC_DIR
+        _SERVERLESS_STATE["waf"] = WAFEngine()
+        _SERVERLESS_STATE["limiter"] = SlidingWindowRateLimiter()
+        _SERVERLESS_STATE["csrf"] = CSRFManager()
+    return _SERVERLESS_STATE
+
+
+class RakshaCareLinkHandler(BaseHTTPRequestHandler):
+    """Hardened REST API + accessible web server with active WAF and audit logging."""
+
+    server_version = "RakshaCareLink/2.6"
+
+    @property
+    def db(self) -> Database:
+        val = getattr(self.server, "db", None)
+        return val if val is not None else _get_serverless_state()["db"]
+
+    @property
+    def public_dir(self) -> Path:
+        val = getattr(self.server, "public_dir", None)
+        return val if val is not None else _get_serverless_state()["public_dir"]
+
+    @property
+    def waf(self) -> WAFEngine:
+        val = getattr(self.server, "waf", None)
+        return val if val is not None else _get_serverless_state()["waf"]
+
+    @property
+    def limiter(self) -> SlidingWindowRateLimiter:
+        val = getattr(self.server, "limiter", None)
+        return val if val is not None else _get_serverless_state()["limiter"]
+
+    @property
+    def csrf(self) -> CSRFManager:
+        val = getattr(self.server, "csrf", None)
+        return val if val is not None else _get_serverless_state()["csrf"]
+
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+    def _client_ip(self) -> str:
+        fwd = self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+        if fwd:
+            return fwd
+        return str(self.client_address[0] if self.client_address else "127.0.0.1")
+
+    def _active_db(self, body: dict[str, Any] | None = None) -> Database:
+        query = parse_qs(urlparse(self.path).query)
+        raw_space = query.get("space", [None])[0] or self.headers.get("X-Workspace-ID")
+        if not raw_space and body:
+            raw_space = body.get("space_id")
+        return get_database_for_space(str(raw_space) if raw_space else None, self.db)
+
+    def _apply_common_headers(self, extra_headers: dict[str, str] | None = None) -> None:
+        for k, v in build_security_headers().items():
+            self.send_header(k, v)
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+
+    def _send_json(self, status: int, payload: Any, extra_headers: dict[str, str] | None = None) -> None:
+        raw = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self._apply_common_headers(extra_headers)
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _send_svg(self, svg_text: str) -> None:
+        raw = svg_text.encode("utf-8")
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "image/svg+xml; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self._apply_common_headers()
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _read_json(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0"))
+        if length <= 0:
+            return {}
+        if length > 5 * 1024 * 1024:
+            raise ValueError("Payload exceeds 5MB limit")
+        raw = self.rfile.read(length).decode("utf-8")
+        data = json.loads(raw) if raw.strip() else {}
+        if not isinstance(data, dict):
+            raise ValueError("JSON payload must be an object")
+        return data
+
+    def _check_rate_and_waf(self, path: str, query_str: str, body: Any = None, is_sensitive: bool = False) -> bool:
+        ip = self._client_ip()
+        allowed, remaining, retry_after = self.limiter.check(ip, is_sensitive=is_sensitive)
+        if not allowed:
+            self.db.log_audit("ANONYMOUS", "RATE_LIMIT_BLOCK", path, ip, "429_BLOCKED")
+            self._send_json(
+                HTTPStatus.TOO_MANY_REQUESTS,
+                {"error": "Rate limit exceeded. Please slow down.", "retry_after_seconds": retry_after},
+                extra_headers={"Retry-After": str(retry_after), "X-RateLimit-Remaining": "0"},
+            )
+            return False
+
+        blocked, rule_id, reason = self.waf.inspect_request(path, query_str, body)
+        if blocked:
+            incident_id = f"WAF-{secrets.token_hex(4).upper()}"
+            self.db.log_audit("WAF_SHIELD", f"BLOCK_{rule_id}", f"{path} ({incident_id})", ip, "403_BLOCKED")
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "error": f"Blocked by RakshaCareLink Security Firewall ({rule_id})",
+                    "rule": rule_id,
+                    "reason": reason,
+                    "incident_ref": incident_id,
+                },
+                extra_headers={"X-WAF-Blocked": rule_id, "X-RateLimit-Remaining": str(remaining)},
+            )
+            return False
+        return True
+
+    def _verify_csrf(self, path: str) -> bool:
+        cookie_hdr = self.headers.get("Cookie", "")
+        cookie = SimpleCookie()
+        try:
+            cookie.load(cookie_hdr)
+        except Exception:
+            cookie = SimpleCookie()
+        seed_morsel = cookie.get("rc_csrf_seed")
+        cookie_seed = seed_morsel.value if seed_morsel else ""
+        header_token = self.headers.get("X-CSRF-Token", "").strip()
+        if not self.csrf.verify_token(cookie_seed, header_token):
+            self.db.log_audit("CSRF_GUARD", "BLOCK_FORGED_MUTATION", path, self._client_ip(), "403_CSRF_FAILED")
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"error": "CSRF validation failed. Fetch /api/security/csrf token first."},
+            )
+            return False
+        return True
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        if not self._check_rate_and_waf(parsed.path, parsed.query, None, is_sensitive=False):
+            return
+        if parsed.path.startswith("/api/"):
+            self._handle_api_get(parsed.path, parse_qs(parsed.query))
+            return
+        self._serve_static(parsed.path)
+
+    def do_POST(self) -> None:
+        parsed = urlparse(self.path)
+        try:
+            body = self._read_json()
+        except (ValueError, json.JSONDecodeError) as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+        sensitive = parsed.path in (
+            "/api/sos",
+            "/api/demo/reset",
+            "/api/security/verify-chain",
+            "/api/workspaces/create",
+        )
+        if not self._check_rate_and_waf(parsed.path, parsed.query, body, is_sensitive=sensitive):
+            return
+        if not self._verify_csrf(parsed.path):
+            return
+        self._handle_api_post(parsed.path, body)
+
+    def do_PATCH(self) -> None:
+        parsed = urlparse(self.path)
+        try:
+            body = self._read_json()
+        except (ValueError, json.JSONDecodeError) as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+        if not self._check_rate_and_waf(parsed.path, parsed.query, body, is_sensitive=True):
+            return
+        if not self._verify_csrf(parsed.path):
+            return
+        self._handle_api_patch(parsed.path, body)
+
+    def _handle_api_get(self, path: str, query: dict[str, list[str]]) -> None:
+        if path == "/api/health":
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "service": "RakshaCareLink",
+                    "waf": "active",
+                    "vercel": bool(os.environ.get("VERCEL")),
+                },
+            )
+            return
+
+        if path == "/api/security/csrf":
+            cookie_hdr = self.headers.get("Cookie", "")
+            cookie = SimpleCookie()
+            try:
+                cookie.load(cookie_hdr)
+            except Exception:
+                cookie = SimpleCookie()
+            existing = cookie.get("rc_csrf_seed")
+            seed, token = self.csrf.issue_token(existing.value if existing else None)
+            self._send_json(
+                HTTPStatus.OK,
+                {"csrf_token": token, "waf_active": True, "csp_enforced": True},
+                extra_headers={"Set-Cookie": f"rc_csrf_seed={seed}; Path=/; HttpOnly; SameSite=Strict"},
+            )
+            return
+
+        db = self._active_db()
+
+        if path == "/api/security/status":
+            bundle = db.get_bundle()
+            chain = db.verify_audit_chain()
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "workspace_id": db.space_id,
+                    "waf_rules_count": len(WAF_SIGNATURES),
+                    "waf_categories": [r[0] for r in WAF_SIGNATURES],
+                    "rate_limiter": {
+                        "general_per_min": self.limiter.general_limit,
+                        "sensitive_per_min": self.limiter.sensitive_limit,
+                    },
+                    "headers_enforced": list(build_security_headers().keys()),
+                    "csrf_protection": "HMAC-SHA256 + SameSite=Strict HttpOnly Cookie",
+                    "audit_chain": chain,
+                    "recent_audit_logs": bundle["audit_logs"],
+                },
+            )
+            return
+
+        if path == "/api/bundle":
+            bundle = db.get_bundle()
+            bundle["referral_metrics"] = compute_referral_metrics(bundle["referrals"])
+            bundle["adherence"] = compute_adherence_traffic_light(bundle["recovery_logs"])
+            bundle["first_aid"] = OFFLINE_FIRST_AID
+            bundle["helplines"] = NATIONAL_HELPLINES
+            bundle["scam_quiz"] = SENIOR_SCAM_QUIZ
+            bundle["audit_chain"] = db.verify_audit_chain()
+            bundle["fhir_sample"] = build_fhir_r4_bundle(bundle["referrals"][0]) if bundle["referrals"] else None
+            self._send_json(HTTPStatus.OK, bundle)
+            return
+
+        if path == "/api/pairing-qr.svg":
+            raw_host = self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "rakshacarelink.vercel.app"
+            safe_host = re.sub(r"[^a-zA-Z0-9\.\:\-]", "", raw_host) or "rakshacarelink.vercel.app"
+            proto = "https" if (self.headers.get("X-Forwarded-Proto") == "https" or ".vercel.app" in safe_host) else "http"
+            pair_url = f"{proto}://{safe_host}/?space={db.space_id}"
+            self._send_svg(generate_qr_svg(pair_url, module_px=5, quiet_zone=3))
+            return
+
+        if path == "/api/referrals/lookup":
+            token = query.get("token", [""])[0].strip()
+            if not token:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "token or referral code is required"})
+                return
+            code = token.split("|", 1)[0].strip()
+            ref = db.get_referral_by_code(code)
+            if ref is not None:
+                db.log_audit("ER_TRIAGE", "READ_PHI_REFERRAL", ref["referral_code"], self._client_ip(), "OK")
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"source": "database", "referral": ref, "fhir_bundle": build_fhir_r4_bundle(ref)},
+                )
+                return
+            if "|" in token:
+                decoded = decode_sms_token(token)
+                db.log_audit("ER_TRIAGE", "DECODE_SMS_TOKEN", decoded["referral_code"], self._client_ip(), "OK")
+                self._send_json(HTTPStatus.OK, {"source": "offline_sms_token", "decoded": decoded})
+                return
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"No referral found for '{token}'"})
+            return
+
+        if path == "/api/referrals/qr.svg":
+            code = query.get("code", [""])[0].strip()
+            ref = db.get_referral_by_code(code) if code else None
+            if ref is None:
+                bundle = db.get_bundle()
+                ref = bundle["referrals"][0] if bundle["referrals"] else None
+            if ref is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "No referral available"})
+                return
+            self._send_svg(generate_qr_svg(ref["sms_token"], module_px=5, quiet_zone=3))
+            return
+
+        if path == "/api/referrals/fhir":
+            code = query.get("code", [""])[0].strip()
+            ref = db.get_referral_by_code(code) if code else None
+            if ref is None:
+                bundle = db.get_bundle()
+                ref = bundle["referrals"][0] if bundle["referrals"] else None
+            if ref is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "No referral available"})
+                return
+            db.log_audit("EHR_BRIDGE", "EXPORT_FHIR_R4", ref["referral_code"], self._client_ip(), "OK")
+            self._send_json(HTTPStatus.OK, build_fhir_r4_bundle(ref))
+            return
+
+        if path == "/api/ice-qr.svg":
+            bundle = db.get_bundle()
+            p = bundle["profile"]
+            ice_text = (
+                f"RAKSHA ICE|{p['full_name']} ({p['age']}y,{p['blood_group']})|"
+                f"ABHA:{p['abha_id']}|ALLERGIES:{','.join(p['allergies'])}|"
+                f"COND:{','.join(p['chronic_conditions'])}|"
+                f"ICE:{p['trusted_contacts'][0]['name']} {p['trusted_contacts'][0]['phone']}"
+            )
+            self._send_svg(generate_qr_svg(ice_text, module_px=5, quiet_zone=3))
+            return
+
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
+
+    def _handle_api_post(self, path: str, body: dict[str, Any]) -> None:
+        ip = self._client_ip()
+        db = self._active_db(body)
+
+        if path == "/api/workspaces/create":
+            raw_code = str(body.get("space_id", "")).strip()
+            candidate = sanitize_space_id(raw_code) if raw_code else "DEMO-INDIA"
+            if candidate == "DEMO-INDIA":
+                candidate = f"FAM-{secrets.randbelow(9000) + 1000}"
+            ws_db = get_database_for_space(candidate, self.db)
+            updates: dict[str, Any] = {}
+            if str(body.get("full_name", "")).strip():
+                updates["full_name"] = str(body["full_name"]).strip()
+            if str(body.get("village_or_city", "")).strip():
+                updates["village_or_city"] = str(body["village_or_city"]).strip()
+            if str(body.get("blood_group", "")).strip():
+                updates["blood_group"] = str(body["blood_group"]).strip()
+            if str(body.get("caregiver_phone", "")).strip():
+                current = ws_db.get_bundle()["profile"]["trusted_contacts"]
+                phone = str(body["caregiver_phone"]).strip()
+                if current:
+                    current[0] = {**current[0], "name": str(body.get("caregiver_name", "Family Caregiver")).strip() or "Family Caregiver", "phone": phone}
+                else:
+                    current = [{"name": str(body.get("caregiver_name", "Family Caregiver")).strip() or "Family Caregiver", "relation": "Primary Caregiver", "phone": phone}]
+                updates["trusted_contacts"] = current
+            if updates:
+                ws_db.update_profile(updates)
+            ws_db.log_audit("WORKSPACE_ADMIN", "CREATE_PRIVATE_SPACE", ws_db.space_id, ip, "OK")
+            self._send_json(
+                HTTPStatus.CREATED,
+                {
+                    "workspace_id": ws_db.space_id,
+                    "cloud_kv_configured": bool(ws_db._kv_url and ws_db._kv_token),
+                },
+            )
+            return
+
+        if path == "/api/telemetry/ping":
+            lat_val = body.get("latitude")
+            lon_val = body.get("longitude")
+            try:
+                lat_f = float(lat_val) if lat_val is not None and str(lat_val).strip() != "" else None
+                lon_f = float(lon_val) if lon_val is not None and str(lon_val).strip() != "" else None
+            except (TypeError, ValueError):
+                lat_f, lon_f = None, None
+            try:
+                bat = int(body.get("battery_pct", 85))
+            except (TypeError, ValueError):
+                bat = 85
+            role = str(body.get("device_role", "Mobile Device")).strip()[:64]
+            net = str(body.get("network_type", "4G")).strip()[:24]
+            loc = str(body.get("location_label", "Mobile GPS Ping")).strip()[:120]
+            awake = str(body.get("awake_status", "Awake & Active")).strip()[:64]
+            pid = db.record_telemetry(role, bat, net, lat_f, lon_f, loc, awake)
+            db.log_audit("DEVICE_MONITOR", "TELEMETRY_PING", role, ip, awake)
+            self._send_json(HTTPStatus.CREATED, {"id": pid, "workspace_id": db.space_id})
+            return
+
+        if path == "/api/security/verify-chain":
+            res = db.verify_audit_chain()
+            db.log_audit("SECURITY_AUDITOR", "VERIFY_AUDIT_CHAIN", "audit_logs", ip, "VALID" if res["valid"] else "TAMPERED")
+            self._send_json(HTTPStatus.OK, res)
+            return
+
+        if path == "/api/scams/classify":
+            content = str(body.get("content", "")).strip()
+            url_hint = str(body.get("url", "")).strip()
+            if not content and not url_hint:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Message text, URL, or screenshot text is required"})
+                return
+            res = classify_scam_input(
+                str(body.get("input_type", "WhatsApp / SMS")),
+                content or url_hint,
+                url_hint=url_hint,
+                screenshot_preview=str(body.get("screenshot_preview", "")),
+            )
+            sid, case_id = db.save_scam_scan(res)
+            db.log_audit("RAKSHA_CAP", f"CLASSIFY_{res['verdict'].upper().replace(' ', '_')}", case_id, ip, "OK")
+            self._send_json(HTTPStatus.CREATED, {"id": sid, "case_id": case_id, **res})
+            return
+
+        if path == "/api/scams/check-caller-apk":
+            identifier = str(body.get("identifier", "")).strip()
+            if not identifier:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Phone number, SMS header, UPI handle, or .apk filename is required"})
+                return
+            res = inspect_caller_or_apk(identifier, str(body.get("context", "")))
+            db.log_audit("CALLER_APK_SHIELD", f"SCREEN_{res['verdict'].upper().replace(' ', '_')}", identifier[:40], ip, "OK")
+            self._send_json(HTTPStatus.OK, res)
+            return
+
+        if path == "/api/scams/report1930":
+            sid = body.get("id")
+            if not sid:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "id is required"})
+                return
+            ok = db.mark_scam_reported(
+                int(sid),
+                ack_number=str(body.get("ack_number", "")),
+                utr=str(body.get("upi_utr", "")),
+            )
+            if ok:
+                db.log_audit("CITIZEN", "FILE_1930_REPORT", f"scan_{sid}", ip, "OK")
+            self._send_json(HTTPStatus.OK if ok else HTTPStatus.NOT_FOUND, {"reported_1930": ok})
+            return
+
+        if path == "/api/sos":
+            bundle = db.get_bundle()
+            lat = body.get("latitude")
+            lon = body.get("longitude")
+            loc_label = str(body.get("location_label", bundle["profile"]["village_or_city"])).strip()
+            sms_payload = build_sos_sms_payload(bundle["profile"], loc_label, lat, lon)
+            sos_id = db.create_sos(
+                str(body.get("trigger_source", "SOS Countdown")),
+                float(lat) if lat is not None else None,
+                float(lon) if lon is not None else None,
+                loc_label,
+                sms_payload,
+            )
+            db.log_audit("CITIZEN_SOS", "TRIGGER_EMERGENCY_SOS", f"sos_{sos_id}", ip, "ACTIVE")
+            self._send_json(HTTPStatus.CREATED, {"id": sos_id, "sms_payload": sms_payload})
+            return
+
+        if path == "/api/sos/resolve":
+            sos_id = body.get("id")
+            if not sos_id:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "id is required"})
+                return
+            ok = db.resolve_sos(int(sos_id))
+            if ok:
+                db.log_audit("CAREGIVER", "RESOLVE_SOS", f"sos_{sos_id}", ip, "RESOLVED")
+            self._send_json(HTTPStatus.OK if ok else HTTPStatus.NOT_FOUND, {"resolved": ok})
+            return
+
+        if path == "/api/referrals":
+            if not body.get("patient_name") or not body.get("sbar_situation"):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "patient_name and sbar_situation are required"})
+                return
+            payload = build_referral_payload(body)
+            created = db.create_referral(payload)
+            if body.get("reserve_bed") and body.get("to_hospital"):
+                lock = db.reserve_bed_and_ambulance(
+                    created["referral_code"],
+                    str(body["to_hospital"]),
+                    str(body.get("bed_type", "ICU / CCU Bed")),
+                )
+                created["bed_reservation"] = lock
+            ref = db.get_referral_by_code(created["referral_code"])
+            db.log_audit("PHC_CLINICIAN", "CREATE_SBAR_REFERRAL", created["referral_code"], ip, "OK")
+            self._send_json(
+                HTTPStatus.CREATED,
+                {**created, "referral": ref, "fhir_bundle": build_fhir_r4_bundle(ref) if ref else None},
+            )
+            return
+
+        if path == "/api/referrals/recommend-hospital":
+            bundle = db.get_bundle()
+            ranked = recommend_hospital(
+                bundle["hospital_beds"],
+                specialty=str(body.get("specialty", "Emergency")),
+                blood_group=str(body.get("blood_group", "O+")),
+                is_maternal=bool(body.get("is_maternal", False)),
+            )
+            self._send_json(HTTPStatus.OK, {"recommendations": ranked})
+            return
+
+        if path == "/api/beds/reserve":
+            code = str(body.get("referral_code", "")).strip()
+            hosp = str(body.get("hospital_name", "")).strip()
+            bed_type = str(body.get("bed_type", "ICU / CCU Bed")).strip()
+            if not code or not hosp:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "referral_code and hospital_name are required"})
+                return
+            res = db.reserve_bed_and_ambulance(code, hosp, bed_type)
+            if res is None:
+                self._send_json(HTTPStatus.CONFLICT, {"error": f"No {bed_type} available at {hosp}"})
+                return
+            db.log_audit("108_DISPATCH", "LOCK_BED_AND_AMBULANCE", f"{code}@{hosp}", ip, "LOCKED")
+            self._send_json(HTTPStatus.CREATED, res)
+            return
+
+        if path == "/api/recovery/parse-discharge":
+            raw_text = str(body.get("text", "")).strip()
+            if not raw_text:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Discharge summary text is required"})
+                return
+            bundle = db.get_bundle()
+            draft = parse_discharge_summary(raw_text, bundle["profile"]["full_name"])
+            self._send_json(HTTPStatus.OK, draft)
+            return
+
+        if path == "/api/recovery/plans":
+            if not body.get("diagnosis") or not body.get("medications"):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "diagnosis and medications are required"})
+                return
+            pid = db.create_recovery_plan(body)
+            db.log_audit("TIER3_MANAGER", "PUBLISH_RECOVERY_PLAN", f"plan_{pid}", ip, "CONFIRMED")
+            self._send_json(HTTPStatus.CREATED, {"id": pid})
+            return
+
+        if path == "/api/recovery/log":
+            tier = int(body.get("tier_level", 1))
+            if tier < 2:
+                db.log_audit("TIER1_VIEWONLY", "ATTEMPT_LOG_DOSE", str(body.get("med_name", "")), ip, "403_RBAC_DENIED")
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"error": "Tier 1 (View-Only) caregivers cannot log doses. Switch to Tier 2 or Tier 3."},
+                )
+                return
+            plan_id = body.get("plan_id")
+            med_name = str(body.get("med_name", "")).strip()
+            if not plan_id or not med_name:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "plan_id and med_name are required"})
+                return
+            lid = db.log_recovery_dose(
+                int(plan_id),
+                med_name,
+                str(body.get("status", "taken")),
+                str(body.get("logged_by", "Caregiver")),
+                tier,
+                reason=str(body.get("reason", "")),
+            )
+            db.log_audit(str(body.get("logged_by", "Caregiver")), "LOG_RECOVERY_DOSE", med_name, ip, "OK")
+            self._send_json(HTTPStatus.CREATED, {"id": lid})
+            return
+
+        if path == "/api/recovery/vitals":
+            for req_field in ("systolic", "diastolic", "spo2", "sugar"):
+                if req_field not in body:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"{req_field} is required"})
+                    return
+            sys_v = int(body["systolic"])
+            dia_v = int(body["diastolic"])
+            spo2_v = int(body["spo2"])
+            sugar_v = int(body["sugar"])
+            note = str(body.get("symptom_note", ""))
+            zone = evaluate_recovery_vital(sys_v, dia_v, spo2_v, sugar_v, note)
+            vid = db.add_recovery_vital(
+                {
+                    "systolic": sys_v,
+                    "diastolic": dia_v,
+                    "spo2": spo2_v,
+                    "sugar": sugar_v,
+                    "weight_kg": float(body.get("weight_kg", 62.0)),
+                    "escalation_zone": zone,
+                    "symptom_note": note,
+                }
+            )
+            db.log_audit("RECOVERY_MONITOR", f"LOG_VITALS_{zone}", f"vital_{vid}", ip, "OK")
+            self._send_json(HTTPStatus.CREATED, {"id": vid, "escalation_zone": zone})
+            return
+
+        if path == "/api/demo/reset":
+            db.reset_demo_data()
+            self._send_json(HTTPStatus.OK, {"reset": True})
+            return
+
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
+
+    def _handle_api_patch(self, path: str, body: dict[str, Any]) -> None:
+        ip = self._client_ip()
+        db = self._active_db(body)
+        if path == "/api/referrals/status":
+            code = str(body.get("referral_code", "")).strip()
+            status = str(body.get("status", "")).strip()
+            nack_reason = str(body.get("nack_reason", "")).strip()
+            er_notes = str(body.get("er_notes", "")).strip()
+            if not code or not status:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "referral_code and status are required"})
+                return
+            if status == "Redirected / NACK" and not (nack_reason or er_notes):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "Mandatory No-Refusal Policy: clinical justification is required to redirect/NACK a referral."},
+                )
+                return
+            ok = db.update_referral_status(code, status, er_notes=er_notes, nack_reason=nack_reason or er_notes)
+            if ok:
+                action = "NACK_ACCOUNTABILITY_ALERT" if status == "Redirected / NACK" else f"UPDATE_STATUS_{status.upper().replace(' ', '_')}"
+                db.log_audit("CITY_ER", action, code, ip, "NACK_LOGGED" if status == "Redirected / NACK" else "OK")
+            self._send_json(HTTPStatus.OK if ok else HTTPStatus.NOT_FOUND, {"updated": ok})
+            return
+
+        if path == "/api/caregivers/tier":
+            mid = body.get("id")
+            tier = body.get("tier_level")
+            if not mid or tier is None:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "id and tier_level are required"})
+                return
+            ok = db.update_caregiver_tier(int(mid), int(tier))
+            if ok:
+                db.log_audit("PATIENT_ADMIN", "CHANGE_CAREGIVER_TIER", f"member_{mid}->T{tier}", ip, "OK")
+            self._send_json(HTTPStatus.OK if ok else HTTPStatus.NOT_FOUND, {"updated": ok})
+            return
+
+        if path == "/api/profile":
+            db.update_profile(body)
+            db.log_audit("PATIENT_ADMIN", "UPDATE_PHI_PROFILE", "citizen_profile", ip, "OK")
+            self._send_json(HTTPStatus.OK, {"updated": True})
+            return
+
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
+
+    def _serve_static(self, raw_path: str) -> None:
+        clean = raw_path.split("?", 1)[0].lstrip("/")
+        if not clean:
+            clean = "index.html"
+        target = (self.public_dir / clean).resolve()
+        public_root = self.public_dir.resolve()
+        if not str(target).startswith(str(public_root)):
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Forbidden"})
+            return
+        if target.is_dir():
+            target = target / "index.html"
+        if not target.exists():
+            target = public_root / "index.html"
+
+        data = target.read_bytes()
+        mime, _ = mimetypes.guess_type(str(target))
+        if target.name == "manifest.webmanifest":
+            mime = "application/manifest+json"
+        mime = mime or "application/octet-stream"
+
+        self.send_response(HTTPStatus.OK)
+        self.send_header(
+            "Content-Type",
+            f"{mime}; charset=utf-8" if mime.startswith("text/") or "json" in mime or "javascript" in mime else mime,
+        )
+        self.send_header("Content-Length", str(len(data)))
+        self._apply_common_headers()
+        if target.name == "sw.js":
+            self.send_header("Service-Worker-Allowed", "/")
+            self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def create_server(
+    host: str = "0.0.0.0",
+    port: int = 8090,
+    db_path: str | Path | None = None,
+    public_dir: str | Path | None = None,
+    general_rate_limit: int = 180,
+    sensitive_rate_limit: int = 40,
+) -> ThreadingHTTPServer:
+    pub = Path(public_dir or PUBLIC_DIR)
+    db = Database(db_path=db_path)
+    server = ThreadingHTTPServer((host, port), RakshaCareLinkHandler)
+    server.db = db  # type: ignore[attr-defined]
+    server.public_dir = pub  # type: ignore[attr-defined]
+    server.waf = WAFEngine()  # type: ignore[attr-defined]
+    server.limiter = SlidingWindowRateLimiter(  # type: ignore[attr-defined]
+        general_limit=general_rate_limit,
+        sensitive_limit=sensitive_rate_limit,
+    )
+    server.csrf = CSRFManager()  # type: ignore[attr-defined]
+    return server

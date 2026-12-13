@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#1e3a8a" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="RakshaCareLink" />
+  <title>RakshaCareLink — Senior Safety, Rural-to-Hospital Referral &amp; WAF-Hardened Health OS</title>
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="stylesheet" href="/css/styles.css" />
+</head>
+<body>
+  <header class="site-header no-print">
+    <div class="header-inner">
+      <button id="brand-home" class="brand-btn" type="button">
+        <div class="brand-badge" aria-hidden="true">RC</div>
+        <div>
+          <div class="brand-title">RakshaCareLink</div>
+          <div class="brand-sub">Scam Shield • 108/SBAR Referral • OWASP WAF Protected</div>
+        </div>
+      </button>
+
+      <div class="header-actions">
+        <span id="rt-clock" class="status-pill waf" title="Live Mobile Real-Time Sync">--:--:--</span>
+        <span id="waf-pill" class="status-pill waf" title="Web Application Firewall, CSRF & CSP Active">WAF + CSP</span>
+        <span id="net-badge" class="status-pill online">Online</span>
+        <button id="btn-space" class="chip-btn accent" type="button" title="Switch or Pair Family/Clinic Workspace">Space: DEMO-INDIA</button>
+        <button id="btn-lang" class="chip-btn" type="button">EN / हिन्दी</button>
+        <button id="btn-font" class="chip-btn" type="button">A+</button>
+        <button id="btn-contrast" class="chip-btn" type="button">Contrast</button>
+        <button id="btn-read" class="chip-btn" type="button">Read Aloud</button>
+        <button id="btn-customize" class="chip-btn" type="button">Patient Setup</button>
+      </div>
+    </div>
+
+    <nav class="nav-bar" aria-label="RakshaCareLink Workspaces">
+      <button class="nav-pill active" data-mode="home" type="button">Home</button>
+      <button class="nav-pill" data-mode="monitor" type="button">Live Monitor</button>
+      <button class="nav-pill" data-mode="raksha" type="button">Raksha Scam &amp; SOS</button>
+      <button class="nav-pill" data-mode="referral" type="button">Clinic → Hospital &amp; Beds</button>
+      <button class="nav-pill" data-mode="recovery" type="button">Home Recovery &amp; Tiers</button>
+      <button class="nav-pill danger-tab" data-mode="emergency" type="button">Offline ICE &amp; FHIR</button>
+      <button class="nav-pill sec-tab" data-mode="security" type="button">Security &amp; WAF</button>
+    </nav>
+  </header>
+
+  <div id="sync-banner" class="sync-banner hidden no-print"></div>
+
+  <main id="app-root" class="app-main">
+    <div class="card">Loading RakshaCareLink secure platform...</div>
+  </main>
+
+  <!-- 5-Second SOS Cancellation Modal -->
+  <div id="sos-modal" class="modal-backdrop hidden no-print" role="dialog" aria-modal="true" aria-labelledby="sos-modal-title">
+    <div class="modal-card" style="border:3px solid var(--danger);text-align:center;">
+      <span class="badge badge-critical">EMERGENCY SOS COUNTDOWN</span>
+      <h2 id="sos-modal-title">Sending Emergency SOS Alert In...</h2>
+      <div id="sos-countdown" class="countdown-big">5</div>
+      <p class="muted">
+        Prepares offline emergency SMS with GPS coordinates, blood group, allergies, and ABHA ID, and opens quick access to 112 / 108 dialers.
+      </p>
+      <div class="form-inline" style="justify-content:center;margin-top:1rem;">
+        <button id="btn-cancel-sos" class="btn btn-primary btn-lg" type="button">CANCEL SOS (False Alarm)</button>
+        <button id="btn-send-sos-now" class="btn btn-danger btn-lg" type="button">Send Now</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Customize Citizen / Patient Modal -->
+  <div id="profile-modal" class="modal-backdrop hidden no-print" role="dialog" aria-modal="true" aria-labelledby="profile-title">
+    <div class="modal-card">
+      <span class="badge badge-info">CITIZEN &amp; PATIENT ONBOARDING</span>
+      <h2 id="profile-title" style="margin:0.35rem 0;">Personalize Safety &amp; Medical Profile</h2>
+      <div class="grid-2" style="gap:0.65rem;">
+        <div><label class="muted">Full Name</label><input id="p-name" class="input" /></div>
+        <div><label class="muted">Age &amp; Blood Group</label>
+          <div class="form-inline">
+            <input id="p-age" class="input" type="number" style="width:90px;" />
+            <input id="p-blood" class="input" style="flex:1;" />
+          </div>
+        </div>
+        <div><label class="muted">ABHA Health ID</label><input id="p-abha" class="input" /></div>
+        <div><label class="muted">Village / City</label><input id="p-loc" class="input" /></div>
+        <div><label class="muted">Allergies (comma-separated)</label><input id="p-allergies" class="input" /></div>
+        <div><label class="muted">Conditions (comma-separated)</label><input id="p-conds" class="input" /></div>
+        <div><label class="muted">Trusted Contact Name</label><input id="p-ice-name" class="input" /></div>
+        <div><label class="muted">Trusted Contact Phone</label><input id="p-ice-phone" class="input" /></div>
+      </div>
+      <div style="margin-top:0.65rem;"><label class="muted">Emergency / Clinical Note</label><input id="p-note" class="input" /></div>
+      <div class="form-inline" style="justify-content:center;margin-top:1rem;">
+        <button id="btn-save-profile" class="btn btn-primary btn-lg" type="button">Save Profile</button>
+        <button id="btn-close-profile" class="btn btn-outline" type="button">Cancel</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Multi-User Workspace & Phone Pairing Modal -->
+  <div id="workspace-modal" class="modal-backdrop hidden no-print" role="dialog" aria-modal="true" aria-labelledby="ws-modal-title">
+    <div class="modal-card">
+      <span class="badge badge-info">MULTI-PHONE &amp; FAMILY WORKSPACES</span>
+      <h2 id="ws-modal-title" style="margin:0.35rem 0;">Connect Phones or Start Your Private Space</h2>
+      <p class="muted" style="margin:0 0 0.9rem;">
+        Every family or rural PHC gets an isolated workspace code (e.g., <code>FAM-4821</code>) so public users never see your data.
+      </p>
+
+      <div class="grid-2" style="gap:0.9rem;align-items:start;">
+        <div class="card" style="margin:0;padding:1rem;">
+          <h4 style="margin:0 0 0.5rem;">1. Create New Private Space</h4>
+          <div class="form-row">
+            <input id="ws-elder-name" class="input" placeholder="Elder / Patient Full Name (e.g. Asha Sharma)" />
+            <input id="ws-village" class="input" placeholder="Village / City (e.g. Sitapur Block)" />
+            <input id="ws-care-phone" class="input" placeholder="Family Caregiver Phone (e.g. +91-98...)" />
+            <input id="ws-custom-code" class="input" placeholder="Optional Code (blank = auto FAM-XXXX)" />
+          </div>
+          <button id="btn-create-ws" class="btn btn-primary" style="width:100%;" type="button">Create Private Space</button>
+        </div>
+
+        <div class="card" style="margin:0;padding:1rem;">
+          <h4 style="margin:0 0 0.5rem;">2. Join Code or Scan Pair QR</h4>
+          <div class="form-inline" style="margin-bottom:0.65rem;">
+            <input id="ws-join-code" class="input" style="flex:1;" placeholder="Enter Code (e.g. FAM-4821)" />
+            <button id="btn-join-ws" class="btn btn-teal" type="button">Join</button>
+          </div>
+          <div id="ws-qr-box" class="qr-frame" style="min-height:135px;">Loading Pair QR...</div>
+          <div class="form-inline" style="margin-top:0.55rem;">
+            <input id="ws-share-link" class="input" readonly style="flex:1;font-size:0.78rem;" />
+            <button id="btn-copy-ws" class="btn btn-outline" type="button">Copy</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="form-inline" style="justify-content:space-between;margin-top:1rem;">
+        <button id="btn-demo-ws" class="btn btn-outline" type="button">Switch Back to DEMO-INDIA</button>
+        <button id="btn-close-ws" class="btn btn-dark" type="button">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Sticky Mobile Navigation Dock (phones <= 768px) -->
+  <nav id="mobile-dock" class="mobile-dock no-print" aria-label="Mobile Quick Navigation">
+    <button class="mobile-dock-btn active" data-mode="home" type="button">Home</button>
+    <button class="mobile-dock-btn" data-mode="monitor" type="button">Monitor</button>
+    <button class="mobile-dock-btn" data-mode="raksha" type="button">Scam/SOS</button>
+    <button class="mobile-dock-btn" data-mode="referral" type="button">108/ER</button>
+    <button class="mobile-dock-btn" data-mode="emergency" type="button">ICE ID</button>
+  </nav>
+
+  <div id="toast-container" class="toast-container no-print" aria-live="polite"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

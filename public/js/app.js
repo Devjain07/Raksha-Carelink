@@ -1,0 +1,444 @@
+import {
+  apiRequest,
+  ensureCsrfToken,
+  esc,
+  flushOfflineQueue,
+  getBackendMode,
+  getCurrentSpaceId,
+  getOfflineQueue,
+  loadPairingQrSvg,
+  onRealtimeBroadcast,
+  setCurrentSpaceId,
+} from "./api.js";
+import { renderEmergencyView } from "./emergency_view.js";
+import { renderHomeView } from "./home_view.js";
+import { renderMonitorView, sendLiveDevicePing } from "./monitor_view.js";
+import { renderRakshaView } from "./raksha_view.js";
+import { renderRecoveryView } from "./recovery_view.js";
+import { renderReferralView } from "./referral_view.js";
+import { renderSecurityView } from "./security_view.js";
+import { speakText } from "./voice.js";
+
+const root = document.getElementById("app-root");
+const netBadge = document.getElementById("net-badge");
+const wafPill = document.getElementById("waf-pill");
+const rtClock = document.getElementById("rt-clock");
+const btnSpace = document.getElementById("btn-space");
+const syncBanner = document.getElementById("sync-banner");
+const toastBox = document.getElementById("toast-container");
+
+let currentMode = new URLSearchParams(window.location.search).get("mode") || "home";
+if (!["home", "monitor", "raksha", "referral", "recovery", "emergency", "security"].includes(currentMode)) {
+  currentMode = "home";
+}
+
+let currentLang = localStorage.getItem("rc_lang") || "en";
+let currentBundle = null;
+let sosTimer = null;
+let autoBeaconTimer = null;
+let pollCounter = 0;
+let lastAlertSignature = "";
+
+function toast(msg) {
+  const el = document.createElement("div");
+  el.className = "toast";
+  el.textContent = msg;
+  toastBox.appendChild(el);
+  setTimeout(() => el.remove(), 3600);
+}
+
+function updateNetStatus() {
+  const online = navigator.onLine;
+  const mode = getBackendMode();
+  netBadge.textContent = online
+    ? mode === "cloud"
+      ? "Cloud Live"
+      : "Live Standalone"
+    : "Offline Mode";
+  netBadge.className = `status-pill ${online ? "online" : "offline"}`;
+  if (wafPill) {
+    wafPill.textContent = mode === "cloud" ? "WAF + CSP Active" : "Client Shield Active";
+  }
+
+  const q = getOfflineQueue().length;
+  if (!online || q > 0 || currentBundle?._offlineCached) {
+    syncBanner.classList.remove("hidden");
+    syncBanner.textContent = !online
+      ? `Offline Mode Active — First-Aid, Medical ID & QR remain accessible (${q} queued action(s)).`
+      : q > 0
+      ? `Syncing ${q} queued offline action(s)...`
+      : "Viewing offline cached snapshot.";
+  } else {
+    syncBanner.classList.add("hidden");
+  }
+}
+
+function updateSpaceBadge() {
+  if (btnSpace) {
+    btnSpace.textContent = `Space: ${currentBundle?.workspace_id || getCurrentSpaceId()}`;
+  }
+}
+
+function playAlertChime(title, bodyText) {
+  if (localStorage.getItem("rc_live_alerts") !== "1") return;
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (AudioCtx) {
+      const ctx = new AudioCtx();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(880, ctx.currentTime);
+      gain.gain.setValueAtTime(0.08, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.35);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.35);
+    }
+  } catch {
+    // Ignore autoplay restriction
+  }
+  try {
+    if ("Notification" in window && Notification.permission === "granted") {
+      new Notification(title, { body: bodyText });
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+function checkLiveAlerts(bundle) {
+  const activeSos = (bundle.sos_events || []).filter((s) => s.active).length;
+  const redVitals = (bundle.recovery_vitals || []).filter((v) => v.escalation_zone === "RED").length;
+  const highScams = (bundle.scam_scans || []).filter((s) => s.verdict === "Scam" && !s.reported_1930).length;
+  const sig = `${activeSos}:${redVitals}:${highScams}`;
+  if (lastAlertSignature && sig !== lastAlertSignature && (activeSos > 0 || redVitals > 0 || highScams > 0)) {
+    playAlertChime(
+      "RakshaCareLink Live Alert",
+      `Active SOS: ${activeSos} | RED Vitals: ${redVitals} | Unfiled Scams: ${highScams}`
+    );
+  }
+  lastAlertSignature = sig;
+}
+
+function startRealtimeTelemetry() {
+  const tickClock = () => {
+    if (rtClock) {
+      rtClock.textContent = new Date().toLocaleTimeString([], { hour12: false });
+    }
+  };
+  tickClock();
+  setInterval(tickClock, 1000);
+
+  onRealtimeBroadcast(() => {
+    refresh({ skipRender: false });
+  });
+
+  // Fast 5s polling on Live Monitor tab; 15s polling on other workspaces when user is not typing
+  setInterval(() => {
+    pollCounter += 1;
+    const isMonitor = currentMode === "monitor";
+    if (!isMonitor && pollCounter % 3 !== 0) return;
+    const tag = document.activeElement?.tagName;
+    if (navigator.onLine && tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") {
+      refresh({ skipRender: false });
+    }
+  }, 5000);
+}
+
+function toggleAutoBeacon(getRole, getLoc) {
+  if (autoBeaconTimer) {
+    clearInterval(autoBeaconTimer);
+    autoBeaconTimer = null;
+    return false;
+  }
+  const role = typeof getRole === "function" ? getRole() : "Senior Phone";
+  const loc = typeof getLoc === "function" ? getLoc() : "Home";
+  sendLiveDevicePing({ role, status: "Auto-Beacon Active", loc, refresh });
+  autoBeaconTimer = setInterval(() => {
+    const curRole = typeof getRole === "function" ? getRole() : role;
+    const curLoc = typeof getLoc === "function" ? getLoc() : loc;
+    sendLiveDevicePing({ role: curRole, status: "Auto-Beacon Active", loc: curLoc, refresh });
+  }, 30000);
+  return true;
+}
+
+function isAutoBeaconEnabled() {
+  return Boolean(autoBeaconTimer);
+}
+
+function setMode(mode) {
+  currentMode = mode;
+  document.querySelectorAll(".nav-pill, .mobile-dock-btn").forEach((b) => {
+    b.classList.toggle("active", b.getAttribute("data-mode") === mode);
+  });
+  window.scrollTo({ top: 0, behavior: "smooth" });
+  renderCurrentView();
+}
+
+async function renderCurrentView() {
+  if (!currentBundle) return;
+  const ctx = {
+    lang: currentLang,
+    toast,
+    setMode,
+    refresh,
+    openSosCountdown,
+    openProfileModal,
+    openWorkspaceModal,
+    toggleAutoBeacon,
+    isAutoBeaconEnabled,
+  };
+
+  if (currentMode === "home") renderHomeView(root, currentBundle, ctx);
+  else if (currentMode === "monitor") await renderMonitorView(root, currentBundle, ctx);
+  else if (currentMode === "raksha") renderRakshaView(root, currentBundle, ctx);
+  else if (currentMode === "referral") await renderReferralView(root, currentBundle, ctx);
+  else if (currentMode === "recovery") renderRecoveryView(root, currentBundle, ctx);
+  else if (currentMode === "security") await renderSecurityView(root, currentBundle, ctx);
+  else await renderEmergencyView(root, currentBundle, ctx);
+}
+
+async function refresh(options = {}) {
+  try {
+    currentBundle = await apiRequest("/api/bundle");
+    updateNetStatus();
+    updateSpaceBadge();
+    checkLiveAlerts(currentBundle);
+    if (!options.skipRender) {
+      await renderCurrentView();
+    }
+  } catch (err) {
+    root.innerHTML = `<div class="alert-banner danger">Failed to load RakshaCareLink: ${esc(err.message)}</div>`;
+  }
+}
+
+async function dispatchSos() {
+  clearInterval(sosTimer);
+  document.getElementById("sos-modal").classList.add("hidden");
+
+  let lat = null;
+  let lon = null;
+  try {
+    if (navigator.geolocation) {
+      const pos = await new Promise((resolve, reject) =>
+        navigator.geolocation.getCurrentPosition(resolve, reject, { timeout: 2500 })
+      );
+      lat = pos.coords.latitude;
+      lon = pos.coords.longitude;
+    }
+  } catch {
+    // Fallback cleanly without GPS
+  }
+
+  await apiRequest("/api/sos", {
+    method: "POST",
+    body: JSON.stringify({
+      trigger_source: "5-Second SOS Countdown",
+      latitude: lat,
+      longitude: lon,
+      location_label: currentBundle?.profile?.village_or_city || "Home",
+    }),
+  });
+  speakText("Emergency SOS alert activated. Offline SMS ready to share.");
+  toast("SOS Alert Activated!");
+  await refresh();
+}
+
+function openSosCountdown() {
+  const modal = document.getElementById("sos-modal");
+  const numEl = document.getElementById("sos-countdown");
+  let count = 5;
+  numEl.textContent = String(count);
+  modal.classList.remove("hidden");
+  clearInterval(sosTimer);
+  sosTimer = setInterval(() => {
+    count -= 1;
+    if (count <= 0) {
+      dispatchSos();
+    } else {
+      numEl.textContent = String(count);
+    }
+  }, 1000);
+}
+
+function openProfileModal() {
+  const p = currentBundle?.profile;
+  if (p) {
+    document.getElementById("p-name").value = p.full_name || "";
+    document.getElementById("p-age").value = p.age || 65;
+    document.getElementById("p-blood").value = p.blood_group || "";
+    document.getElementById("p-abha").value = p.abha_id || "";
+    document.getElementById("p-loc").value = p.village_or_city || "";
+    document.getElementById("p-allergies").value = (p.allergies || []).join(", ");
+    document.getElementById("p-conds").value = (p.chronic_conditions || []).join(", ");
+    document.getElementById("p-ice-name").value = p.trusted_contacts?.[0]?.name || "";
+    document.getElementById("p-ice-phone").value = p.trusted_contacts?.[0]?.phone || "";
+    document.getElementById("p-note").value = p.emergency_note || "";
+  }
+  document.getElementById("profile-modal").classList.remove("hidden");
+}
+
+function openWorkspaceModal() {
+  const spaceId = getCurrentSpaceId();
+  document.getElementById("ws-join-code").value = spaceId === "DEMO-INDIA" ? "" : spaceId;
+  document.getElementById("ws-share-link").value = `${window.location.origin}/?space=${encodeURIComponent(spaceId)}`;
+  document.getElementById("workspace-modal").classList.remove("hidden");
+  loadPairingQrSvg(spaceId).then((svg) => {
+    const box = document.getElementById("ws-qr-box");
+    if (box) box.innerHTML = svg;
+  });
+}
+
+function setupControls() {
+  document.getElementById("brand-home").addEventListener("click", () => setMode("home"));
+  document.querySelectorAll(".nav-pill, .mobile-dock-btn").forEach((b) => {
+    b.addEventListener("click", () => setMode(b.getAttribute("data-mode")));
+  });
+  if (btnSpace) {
+    btnSpace.addEventListener("click", openWorkspaceModal);
+  }
+  document.getElementById("btn-close-ws").addEventListener("click", () => {
+    document.getElementById("workspace-modal").classList.add("hidden");
+  });
+  document.getElementById("btn-copy-ws").addEventListener("click", async () => {
+    const inp = document.getElementById("ws-share-link");
+    try {
+      await navigator.clipboard.writeText(inp.value);
+      toast("Workspace invite link copied!");
+    } catch {
+      inp.select();
+      toast("Select & copy the workspace link.");
+    }
+  });
+  document.getElementById("btn-create-ws").addEventListener("click", async () => {
+    const created = await apiRequest("/api/workspaces/create", {
+      method: "POST",
+      body: JSON.stringify({
+        space_id: document.getElementById("ws-custom-code").value.trim(),
+        full_name: document.getElementById("ws-elder-name").value.trim(),
+        village_or_city: document.getElementById("ws-village").value.trim(),
+        caregiver_phone: document.getElementById("ws-care-phone").value.trim(),
+      }),
+    });
+    const nextCode = setCurrentSpaceId(created.workspace_id);
+    document.getElementById("workspace-modal").classList.add("hidden");
+    toast(`Private workspace ${nextCode} activated!`);
+    await refresh();
+  });
+  document.getElementById("btn-join-ws").addEventListener("click", async () => {
+    const raw = document.getElementById("ws-join-code").value.trim();
+    if (!raw) {
+      toast("Enter a 3-24 character workspace code first.");
+      return;
+    }
+    const nextCode = setCurrentSpaceId(raw);
+    document.getElementById("workspace-modal").classList.add("hidden");
+    toast(`Joined workspace ${nextCode}`);
+    await refresh();
+  });
+  document.getElementById("btn-demo-ws").addEventListener("click", async () => {
+    setCurrentSpaceId("DEMO-INDIA");
+    document.getElementById("workspace-modal").classList.add("hidden");
+    toast("Switched back to DEMO-INDIA");
+    await refresh();
+  });
+
+  const btnLang = document.getElementById("btn-lang");
+  const syncLang = () => {
+    btnLang.textContent = currentLang === "hi" ? "हिन्दी Active" : "EN / हिन्दी";
+    btnLang.classList.toggle("active", currentLang === "hi");
+  };
+  syncLang();
+  btnLang.addEventListener("click", () => {
+    currentLang = currentLang === "en" ? "hi" : "en";
+    localStorage.setItem("rc_lang", currentLang);
+    syncLang();
+    renderCurrentView();
+  });
+
+  const btnFont = document.getElementById("btn-font");
+  btnFont.addEventListener("click", () => {
+    document.body.classList.toggle("font-xl");
+    btnFont.classList.toggle("active");
+    localStorage.setItem("rc_font", document.body.classList.contains("font-xl") ? "1" : "0");
+  });
+  if (localStorage.getItem("rc_font") === "1") {
+    document.body.classList.add("font-xl");
+    btnFont.classList.add("active");
+  }
+
+  const btnContrast = document.getElementById("btn-contrast");
+  btnContrast.addEventListener("click", () => {
+    document.body.classList.toggle("high-contrast");
+    btnContrast.classList.toggle("active");
+    localStorage.setItem("rc_contrast", document.body.classList.contains("high-contrast") ? "1" : "0");
+  });
+  if (localStorage.getItem("rc_contrast") === "1") {
+    document.body.classList.add("high-contrast");
+    btnContrast.classList.add("active");
+  }
+
+  document.getElementById("btn-read").addEventListener("click", () => {
+    const p = currentBundle?.profile;
+    if (!p) return;
+    speakText(`RakshaCareLink workspace for ${p.full_name}. Blood group ${p.blood_group}. Use Raksha Scam and SOS to check suspicious messages or call 112, or open Clinic to Hospital and Beds for SBAR handoffs and 108 ambulance bed reservation.`);
+  });
+
+  document.getElementById("btn-cancel-sos").addEventListener("click", () => {
+    clearInterval(sosTimer);
+    document.getElementById("sos-modal").classList.add("hidden");
+    toast("SOS cancelled safely.");
+  });
+  document.getElementById("btn-send-sos-now").addEventListener("click", dispatchSos);
+
+  document.getElementById("btn-customize").addEventListener("click", openProfileModal);
+  document.getElementById("btn-close-profile").addEventListener("click", () => {
+    document.getElementById("profile-modal").classList.add("hidden");
+  });
+
+  document.getElementById("btn-save-profile").addEventListener("click", async () => {
+    const existing = currentBundle?.profile?.trusted_contacts || [];
+    const primary = {
+      ...(existing[0] || { relation: "Primary Family Contact" }),
+      name: document.getElementById("p-ice-name").value.trim() || "Family Contact",
+      phone: document.getElementById("p-ice-phone").value.trim() || "+91-98765-43210",
+    };
+    await apiRequest("/api/profile", {
+      method: "PATCH",
+      body: JSON.stringify({
+        full_name: document.getElementById("p-name").value.trim(),
+        age: Number(document.getElementById("p-age").value || 65),
+        blood_group: document.getElementById("p-blood").value.trim(),
+        abha_id: document.getElementById("p-abha").value.trim(),
+        village_or_city: document.getElementById("p-loc").value.trim(),
+        allergies: document.getElementById("p-allergies").value.split(",").map((s) => s.trim()).filter(Boolean),
+        chronic_conditions: document.getElementById("p-conds").value.split(",").map((s) => s.trim()).filter(Boolean),
+        trusted_contacts: [primary, ...existing.slice(1)],
+        emergency_note: document.getElementById("p-note").value.trim(),
+      }),
+    });
+    document.getElementById("profile-modal").classList.add("hidden");
+    toast("Profile updated!");
+    await refresh();
+  });
+
+  window.addEventListener("online", async () => {
+    updateNetStatus();
+    const n = await flushOfflineQueue();
+    if (n > 0) toast(`Synced ${n} offline item(s).`);
+    await refresh();
+  });
+  window.addEventListener("offline", updateNetStatus);
+
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  }
+}
+
+setupControls();
+ensureCsrfToken().catch(() => {});
+setMode(currentMode);
+refresh();
+startRealtimeTelemetry();
