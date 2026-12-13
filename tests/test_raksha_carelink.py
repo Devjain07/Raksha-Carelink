@@ -456,7 +456,7 @@ class VercelServerlessConfigTests(unittest.TestCase):
     def test_vercel_json_and_bare_serverless_handler(self) -> None:
         v_cfg = json.loads((PROJECT_ROOT / "vercel.json").read_text(encoding="utf-8"))
         self.assertEqual(v_cfg["outputDirectory"], "public")
-        self.assertEqual(v_cfg["rewrites"][0]["destination"], "/api/index.py")
+        self.assertEqual(v_cfg["rewrites"][0]["destination"], "/api/index.py?__path=/api/$1")
 
         # Simulate Vercel's serverless HTTPServer (no .db / .waf / .csrf attributes attached)
         from api.index import handler as vercel_handler
@@ -476,6 +476,21 @@ class VercelServerlessConfigTests(unittest.TestCase):
             with urllib.request.urlopen(f"http://127.0.0.1:{srv.server_port}/api/bundle", timeout=5) as resp:
                 self.assertEqual(resp.status, 200)
                 self.assertEqual(json.loads(resp.read().decode("utf-8"))["profile"]["full_name"], "Kamla Devi")
+            # Simulate Vercel rewrite forwarding /api/bundle -> /api/index.py?__path=/api/bundle
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{srv.server_port}/api/index.py?__path=/api/bundle&space=DEMO-INDIA",
+                timeout=5,
+            ) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(json.loads(resp.read().decode("utf-8"))["workspace_id"], "DEMO-INDIA")
+            # Simulate Vercel X-Now-Route-Matches fallback when destination has no __path
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{srv.server_port}/api/index.py",
+                headers={"X-Now-Route-Matches": "1=health"},
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertTrue(json.loads(resp.read().decode("utf-8"))["ok"])
         finally:
             srv.shutdown()
             srv.server_close()

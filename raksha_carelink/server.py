@@ -96,9 +96,50 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
             return fwd
         return str(self.client_address[0] if self.client_address else "127.0.0.1")
 
-    def _active_db(self, body: dict[str, Any] | None = None) -> Database:
-        query = parse_qs(urlparse(self.path).query)
-        raw_space = query.get("space", [None])[0] or self.headers.get("X-Workspace-ID")
+    def _resolve_request_target(self) -> tuple[str, str, dict[str, list[str]]]:
+        """Resolve original API path & query across direct HTTP and Vercel rewrites."""
+        parsed = urlparse(self.path)
+        query = parse_qs(parsed.query, keep_blank_values=False)
+        path = parsed.path
+
+        if path in ("/api/index.py", "/api/index", "/api", "/"):
+            rewritten = query.pop("__path", [None])[0]
+            if rewritten:
+                rewritten = rewritten.strip()
+                if not rewritten.startswith("/"):
+                    rewritten = f"/api/{rewritten}"
+                path = rewritten
+            else:
+                orig = (
+                    self.headers.get("X-Vercel-Original-Path")
+                    or self.headers.get("X-Original-URL")
+                    or ""
+                ).strip()
+                if orig:
+                    path = urlparse(orig).path or path
+                else:
+                    matches = self.headers.get("X-Now-Route-Matches", "").strip()
+                    if matches:
+                        match_qs = parse_qs(matches)
+                        seg = (match_qs.get("1") or match_qs.get("path") or [None])[0]
+                        if seg:
+                            seg = seg.lstrip("/")
+                            path = seg if seg.startswith("api/") else f"/api/{seg}"
+                            if not path.startswith("/"):
+                                path = f"/{path}"
+        else:
+            query.pop("__path", None)
+
+        if "__path=" in parsed.query:
+            raw_parts = [p for p in parsed.query.split("&") if not p.startswith("__path=")]
+            clean_query_str = "&".join(raw_parts)
+        else:
+            clean_query_str = parsed.query
+        return path, clean_query_str, query
+
+    def _active_db(self, body: dict[str, Any] | None = None, query: dict[str, list[str]] | None = None) -> Database:
+        q = query if query is not None else self._resolve_request_target()[2]
+        raw_space = q.get("space", [None])[0] or self.headers.get("X-Workspace-ID")
         if not raw_space and body:
             raw_space = body.get("space_id")
         return get_database_for_space(str(raw_space) if raw_space else None, self.db)
@@ -191,45 +232,45 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
         return True
 
     def do_GET(self) -> None:
-        parsed = urlparse(self.path)
-        if not self._check_rate_and_waf(parsed.path, parsed.query, None, is_sensitive=False):
+        path, query_str, query = self._resolve_request_target()
+        if not self._check_rate_and_waf(path, query_str, None, is_sensitive=False):
             return
-        if parsed.path.startswith("/api/"):
-            self._handle_api_get(parsed.path, parse_qs(parsed.query))
+        if path.startswith("/api/"):
+            self._handle_api_get(path, query)
             return
-        self._serve_static(parsed.path)
+        self._serve_static(path)
 
     def do_POST(self) -> None:
-        parsed = urlparse(self.path)
+        path, query_str, query = self._resolve_request_target()
         try:
             body = self._read_json()
         except (ValueError, json.JSONDecodeError) as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return
-        sensitive = parsed.path in (
+        sensitive = path in (
             "/api/sos",
             "/api/demo/reset",
             "/api/security/verify-chain",
             "/api/workspaces/create",
         )
-        if not self._check_rate_and_waf(parsed.path, parsed.query, body, is_sensitive=sensitive):
+        if not self._check_rate_and_waf(path, query_str, body, is_sensitive=sensitive):
             return
-        if not self._verify_csrf(parsed.path):
+        if not self._verify_csrf(path):
             return
-        self._handle_api_post(parsed.path, body)
+        self._handle_api_post(path, body, query)
 
     def do_PATCH(self) -> None:
-        parsed = urlparse(self.path)
+        path, query_str, query = self._resolve_request_target()
         try:
             body = self._read_json()
         except (ValueError, json.JSONDecodeError) as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return
-        if not self._check_rate_and_waf(parsed.path, parsed.query, body, is_sensitive=True):
+        if not self._check_rate_and_waf(path, query_str, body, is_sensitive=True):
             return
-        if not self._verify_csrf(parsed.path):
+        if not self._verify_csrf(path):
             return
-        self._handle_api_patch(parsed.path, body)
+        self._handle_api_patch(path, body, query)
 
     def _handle_api_get(self, path: str, query: dict[str, list[str]]) -> None:
         if path == "/api/health":
@@ -260,7 +301,7 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
             )
             return
 
-        db = self._active_db()
+        db = self._active_db(query=query)
 
         if path == "/api/security/status":
             bundle = db.get_bundle()
@@ -364,9 +405,9 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
 
-    def _handle_api_post(self, path: str, body: dict[str, Any]) -> None:
+    def _handle_api_post(self, path: str, body: dict[str, Any], query: dict[str, list[str]] | None = None) -> None:
         ip = self._client_ip()
-        db = self._active_db(body)
+        db = self._active_db(body, query=query)
 
         if path == "/api/workspaces/create":
             raw_code = str(body.get("space_id", "")).strip()
@@ -623,9 +664,9 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
 
-    def _handle_api_patch(self, path: str, body: dict[str, Any]) -> None:
+    def _handle_api_patch(self, path: str, body: dict[str, Any], query: dict[str, list[str]] | None = None) -> None:
         ip = self._client_ip()
-        db = self._active_db(body)
+        db = self._active_db(body, query=query)
         if path == "/api/referrals/status":
             code = str(body.get("referral_code", "")).strip()
             status = str(body.get("status", "")).strip()

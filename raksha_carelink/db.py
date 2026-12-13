@@ -122,6 +122,8 @@ class Database:
 
     @contextmanager
     def connect(self, sync_cloud: bool = False) -> Iterator[sqlite3.Connection]:
+        if sync_cloud and self._kv_url and self._kv_token:
+            self.cloud_pull()
         conn = sqlite3.connect(self.db_path, timeout=15.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
