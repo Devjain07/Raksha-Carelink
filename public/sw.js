@@ -1,7 +1,10 @@
-const CACHE_NAME = "rakshacarelink-v4";
+const CACHE_NAME = "rakshacarelink-v5";
 const SHELL = [
   "/",
   "/index.html",
+  "/manifest.webmanifest",
+  "/icons/icon-192.png",
+  "/icons/icon-512.png",
   "/css/styles.css",
   "/js/api.js",
   "/js/qr_client.js",

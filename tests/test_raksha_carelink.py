@@ -260,6 +260,8 @@ class RakshaCareLinkSecurityAndApiTests(unittest.TestCase):
             "/",
             "/css/styles.css",
             "/manifest.webmanifest",
+            "/icons/icon-192.png",
+            "/icons/icon-512.png",
             "/sw.js",
             "/js/api.js",
             "/js/qr_client.js",
