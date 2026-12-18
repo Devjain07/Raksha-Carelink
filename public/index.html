@@ -47,6 +47,7 @@
       <button class="nav-pill" data-mode="referral" type="button">Clinic → Hospital &amp; Beds</button>
       <button class="nav-pill" data-mode="recovery" type="button">Home Recovery &amp; Tiers</button>
       <button class="nav-pill danger-tab" data-mode="emergency" type="button">Offline ICE &amp; FHIR</button>
+      <button class="nav-pill" data-mode="vault" type="button">Confidential Docs</button>
       <button class="nav-pill sec-tab" data-mode="security" type="button">Security &amp; WAF</button>
     </nav>
   </header>
@@ -171,6 +172,12 @@
             </div>
             <button id="btn-auth-login" class="btn btn-primary" style="width:100%;" type="button">Unlock My Private Profile</button>
 
+            <div id="auth-2fa-login-step" class="hidden" style="margin-top:0.75rem;padding:0.75rem;border:1px solid var(--primary);border-radius:12px;background:var(--surface-alt);">
+              <div style="font-weight:800;font-size:0.86rem;color:var(--primary);margin-bottom:0.35rem;">Microsoft Authenticator 2FA Required</div>
+              <input id="auth-login-totp" class="input" inputmode="numeric" maxlength="6" placeholder="6-digit Authenticator code" style="margin-bottom:0.45rem;" />
+              <button id="btn-auth-login-2fa" class="btn btn-teal" style="width:100%;" type="button">Verify 2FA &amp; Sign In</button>
+            </div>
+
             <hr style="border:none;border-top:1px solid var(--border);margin:0.9rem 0;" />
             <h4 style="margin:0 0 0.45rem;font-size:0.92rem;">Forgot Password? Recover with Backup Code</h4>
             <div class="form-row" style="gap:0.45rem;">
@@ -209,6 +216,30 @@
         <div id="auth-recovery-reveal" class="alert-banner warn hidden">
           <strong>SAVE YOUR ONE-TIME RECOVERY CODE (SHOWN ONCE):</strong>
           <div style="margin-top:0.35rem;font-size:1.05rem;"><code id="auth-recovery-code-text"></code></div>
+        </div>
+
+        <div class="card" style="margin:0.75rem 0;padding:1rem;background:var(--surface-alt);">
+          <h4 style="margin:0 0 0.5rem;">Microsoft Authenticator Two-Factor Authentication (2FA)</h4>
+          <div id="auth-2fa-status-line" class="muted" style="margin-bottom:0.55rem;">Status: Checking...</div>
+          <div id="auth-2fa-setup-controls" class="form-row" style="gap:0.45rem;">
+            <input id="auth-2fa-pw" class="input" type="password" placeholder="Current password to generate 2FA QR" />
+            <button id="btn-auth-2fa-setup" class="btn btn-teal" type="button">Setup Microsoft Authenticator (QR)</button>
+            <div id="auth-2fa-qr-panel" class="hidden" style="margin-top:0.5rem;">
+              <div id="auth-2fa-qr-box" class="qr-frame" style="min-height:150px;"></div>
+              <div class="muted" style="font-size:0.78rem;margin:0.35rem 0;">Secret: <code id="auth-2fa-secret-txt"></code></div>
+              <div class="form-inline">
+                <input id="auth-2fa-confirm-code" class="input" inputmode="numeric" maxlength="6" placeholder="6-digit code" style="width:140px;" />
+                <button id="btn-auth-2fa-confirm" class="btn btn-primary" type="button">Confirm &amp; Enable 2FA</button>
+              </div>
+            </div>
+          </div>
+          <div id="auth-2fa-disable-controls" class="hidden form-row" style="gap:0.45rem;">
+            <div class="grid-2" style="gap:0.45rem;">
+              <input id="auth-2fa-dis-pw" class="input" type="password" placeholder="Current Password" />
+              <input id="auth-2fa-dis-code" class="input" inputmode="numeric" maxlength="6" placeholder="6-digit Authenticator Code" />
+            </div>
+            <button id="btn-auth-2fa-disable" class="btn btn-outline" type="button">Disable 2FA</button>
+          </div>
         </div>
 
         <div class="card" style="margin:0.75rem 0;padding:1rem;background:var(--surface-alt);">

@@ -8,12 +8,14 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from .knowledge_base import (
+    BRAND_OFFICIAL_DOMAINS,
     DANGEROUS_EXTENSIONS,
     OFFICIAL_DOMAINS,
     SCAM_PATTERNS,
     SPOOF_CALL_PREFIXES,
     SPOOF_KEYWORDS,
     SUSPICIOUS_TLDS,
+    SUSPICIOUS_URL_PATH_KEYWORDS,
     TELEMARKETER_PREFIXES,
     TRAI_VERIFIED_SUFFIXES,
     UPI_CONSUMER_HANDLES,
@@ -81,8 +83,10 @@ def inspect_url(url: str) -> tuple[int, list[str]]:
     normalized = url.strip() if url.lower().strip().startswith("http") else f"http://{url.strip()}"
     parsed = urlparse(normalized)
     host = (parsed.hostname or "").lower()
+    path_q = f"{parsed.path or ''} {parsed.query or ''}".lower()
     score = 0
     flags: list[str] = []
+    official = is_official_domain(host)
 
     if ZERO_WIDTH_RE.search(url):
         score += 36
@@ -105,9 +109,17 @@ def inspect_url(url: str) -> tuple[int, list[str]]:
     if re.match(r"^\d{1,3}(?:\.\d{1,3}){3}$", host):
         score += 35
         flags.append("Raw IP Address Link Instead of Official Domain")
-    if any(k in host for k in SPOOF_KEYWORDS) and not is_official_domain(host):
+    if any(k in host for k in SPOOF_KEYWORDS) and not official:
         score += 35
         flags.append(f"Lookalike Official Brand/Gov Impersonation Outside Verified Registry ({host})")
+    for brand, off_doms in BRAND_OFFICIAL_DOMAINS.items():
+        if (brand in host or brand in path_q) and not any(host == d or host.endswith(f".{d}") for d in off_doms):
+            score += 26
+            flags.append(f"Brand Domain Mismatch: mentions '{brand}', but official domain is {', '.join(off_doms)}")
+            break
+    if not official and any(kw in path_q for kw in SUSPICIOUS_URL_PATH_KEYWORDS):
+        score += 24
+        flags.append("Suspicious Verification / Reward / Login Path Outside Official Registry")
     if host.count(".") >= 4 or host.count("-") >= 3:
         score += 20
         flags.append("Suspicious Subdomain Stacking or Hyphen-Stuffed Phishing Host")
@@ -124,6 +136,11 @@ def inspect_url(url: str) -> tuple[int, list[str]]:
     if any(url.lower().strip().endswith(ext) for ext in DANGEROUS_EXTENSIONS):
         score += 52
         flags.append("Direct Executable / .apk Download Link (OTP Stealer Risk)")
+
+    # Unverified external website links must NEVER default to 'Likely Safe' without verification
+    if not official and host and score < 24:
+        score += 24
+        flags.append(f"Unverified External Website Outside Verified Registry ({host}) — Confirm Before Opening")
 
     return score, flags
 

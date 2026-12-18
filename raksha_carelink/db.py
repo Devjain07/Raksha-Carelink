@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -17,6 +18,7 @@ from typing import Any, Iterator
 
 from .engines import build_sos_sms_payload, normalize_threat_indicator
 from .security import (
+    VaultCipher,
     compute_audit_hash,
     compute_evidence_seal,
     compute_sos_verification,
@@ -380,6 +382,16 @@ class Database:
                     awake_status TEXT NOT NULL DEFAULT 'Awake & Active',
                     pinged_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS confidential_documents (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    doc_ref TEXT NOT NULL UNIQUE,
+                    category TEXT NOT NULL,
+                    has_attachment INTEGER NOT NULL DEFAULT 0,
+                    enc_payload TEXT NOT NULL,
+                    integrity_sha256 TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
                 """
             )
             # Safe schema migrations for existing SQLite files / Upstash snapshots
@@ -414,6 +426,7 @@ class Database:
     def reset_demo_data(self) -> None:
         with self.connect(sync_cloud=True) as conn:
             for table in (
+                "confidential_documents",
                 "safety_checkins",
                 "sos_security",
                 "threat_blocklist",
@@ -455,6 +468,7 @@ class Database:
 
         with self.connect(sync_cloud=True) as conn:
             for table in (
+                "confidential_documents",
                 "safety_checkins",
                 "threat_blocklist",
                 "telemetry_pings",
@@ -1744,6 +1758,135 @@ class Database:
                     now,
                 ),
             )
+
+    def count_confidential_documents(self) -> int:
+        with self.connect() as conn:
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM confidential_documents").fetchone()
+            return int(row["cnt"] if row else 0)
+
+    def add_confidential_document(self, cipher: VaultCipher, data: dict[str, Any]) -> dict[str, Any]:
+        allowed_cats = {
+            "Medical Report",
+            "Discharge Paper",
+            "Receipt",
+            "Prescription",
+            "Personal Confidential",
+        }
+        category = str(data.get("category", "Medical Report")).strip()
+        if category not in allowed_cats:
+            category = "Personal Confidential"
+        title = str(data.get("title", "")).strip()[:120]
+        if not title:
+            raise ValueError("Document title is required")
+        issuer = str(data.get("issuer", "")).strip()[:120]
+        doc_date = str(data.get("doc_date", today_str())).strip()[:32]
+        notes = str(data.get("notes", "")).strip()[:4000]
+        file_name = str(data.get("file_name", "")).strip()[:120]
+        file_mime = str(data.get("file_mime", "")).strip()[:64]
+        file_data_url = str(data.get("file_data_url", "")).strip()
+        has_att = 1 if file_data_url else 0
+
+        now = utc_now_iso()
+        with self.connect(sync_cloud=True) as conn:
+            doc_ref = f"DOC-{secrets.token_hex(3).upper()}"
+            while conn.execute("SELECT id FROM confidential_documents WHERE doc_ref = ?", (doc_ref,)).fetchone():
+                doc_ref = f"DOC-{secrets.token_hex(3).upper()}"
+            secret_blob = json.dumps(
+                {
+                    "title": title,
+                    "issuer": issuer,
+                    "doc_date": doc_date,
+                    "notes": notes,
+                    "file_name": file_name,
+                    "file_mime": file_mime,
+                    "file_data_url": file_data_url,
+                },
+                ensure_ascii=False,
+            )
+            integrity = hashlib.sha256(f"{doc_ref}|{category}|{secret_blob}".encode("utf-8")).hexdigest()
+            enc_payload = cipher.encrypt_text(secret_blob, context=f"doc:{self.space_id}")
+            cur = conn.execute(
+                """
+                INSERT INTO confidential_documents (
+                    doc_ref, category, has_attachment, enc_payload, integrity_sha256, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (doc_ref, category, has_att, enc_payload, integrity, now),
+            )
+            return {
+                "id": int(cur.lastrowid),
+                "doc_ref": doc_ref,
+                "category": category,
+                "title": title,
+                "issuer": issuer,
+                "doc_date": doc_date,
+                "has_attachment": bool(has_att),
+                "file_name": file_name,
+                "file_mime": file_mime,
+                "integrity_sha256": integrity[:16],
+                "created_at": now,
+            }
+
+    def list_confidential_documents(self, cipher: VaultCipher) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT * FROM confidential_documents ORDER BY id DESC").fetchall()
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            plain = cipher.decrypt_text(str(r["enc_payload"]), context=f"doc:{self.space_id}")
+            if not plain:
+                continue
+            try:
+                meta = json.loads(plain)
+            except ValueError:
+                continue
+            items.append(
+                {
+                    "id": int(r["id"]),
+                    "doc_ref": str(r["doc_ref"]),
+                    "category": str(r["category"]),
+                    "title": str(meta.get("title", "")),
+                    "issuer": str(meta.get("issuer", "")),
+                    "doc_date": str(meta.get("doc_date", "")),
+                    "notes": str(meta.get("notes", "")),
+                    "has_attachment": bool(int(r["has_attachment"] or 0)),
+                    "file_name": str(meta.get("file_name", "")),
+                    "file_mime": str(meta.get("file_mime", "")),
+                    "integrity_sha256": str(r["integrity_sha256"])[:16],
+                    "created_at": str(r["created_at"]),
+                }
+            )
+        return items
+
+    def get_confidential_document(self, cipher: VaultCipher, doc_id: int) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            r = conn.execute("SELECT * FROM confidential_documents WHERE id = ?", (int(doc_id),)).fetchone()
+        if r is None:
+            return None
+        plain = cipher.decrypt_text(str(r["enc_payload"]), context=f"doc:{self.space_id}")
+        if not plain:
+            return None
+        meta = json.loads(plain)
+        expected = hashlib.sha256(f"{r['doc_ref']}|{r['category']}|{plain}".encode("utf-8")).hexdigest()
+        return {
+            "id": int(r["id"]),
+            "doc_ref": str(r["doc_ref"]),
+            "category": str(r["category"]),
+            "title": str(meta.get("title", "")),
+            "issuer": str(meta.get("issuer", "")),
+            "doc_date": str(meta.get("doc_date", "")),
+            "notes": str(meta.get("notes", "")),
+            "has_attachment": bool(int(r["has_attachment"] or 0)),
+            "file_name": str(meta.get("file_name", "")),
+            "file_mime": str(meta.get("file_mime", "")),
+            "file_data_url": str(meta.get("file_data_url", "")),
+            "integrity_verified": expected == str(r["integrity_sha256"]),
+            "created_at": str(r["created_at"]),
+        }
+
+    def delete_confidential_document(self, doc_id: int) -> bool:
+        with self.connect(sync_cloud=True) as conn:
+            cur = conn.execute("DELETE FROM confidential_documents WHERE id = ?", (int(doc_id),))
+            return cur.rowcount > 0
 
 
 _SPACE_DB_CACHE: dict[tuple[str, str], Database] = {}

@@ -38,6 +38,7 @@ from .security import (
     CSRFManager,
     SessionTokenManager,
     SlidingWindowRateLimiter,
+    VaultCipher,
     WAFEngine,
     WAF_SIGNATURES,
     build_security_headers,
@@ -62,6 +63,7 @@ def _get_serverless_state() -> dict[str, Any]:
         _SERVERLESS_STATE["limiter"] = SlidingWindowRateLimiter()
         _SERVERLESS_STATE["csrf"] = CSRFManager()
         _SERVERLESS_STATE["sessions"] = SessionTokenManager()
+        _SERVERLESS_STATE["vault_cipher"] = VaultCipher()
     return _SERVERLESS_STATE
 
 
@@ -104,6 +106,11 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
     def sessions(self) -> SessionTokenManager:
         val = getattr(self.server, "sessions", None)
         return val if val is not None else _get_serverless_state()["sessions"]
+
+    @property
+    def vault_cipher(self) -> VaultCipher:
+        val = getattr(self.server, "vault_cipher", None)
+        return val if val is not None else _get_serverless_state()["vault_cipher"]
 
     def log_message(self, format: str, *args: Any) -> None:
         return
@@ -173,13 +180,69 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
         morsel = self._parse_cookies().get("rc_auth_session")
         if not morsel or not morsel.value:
             return None
-        sess = self.sessions.verify_session(morsel.value)
+        sess = self.sessions.verify_session(morsel.value, expected_purpose="session")
         if not sess:
             return None
         acct = self.auth.get_account_by_id(int(sess["uid"]))
-        if acct is not None and int(acct["token_version"]) != int(sess.get("ver", 1)):
+        if acct is None or int(acct["token_version"]) != int(sess.get("ver", 1)):
             return None
         return sess
+
+    def _current_vault_unlock(self, sess: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        active_sess = sess or self._current_session()
+        if not active_sess:
+            return None
+        acct = self.auth.get_account_by_id(int(active_sess["uid"]))
+        if not acct or not acct.get("totp_enabled"):
+            return None
+        morsel = self._parse_cookies().get("rc_vault_unlock")
+        if not morsel or not morsel.value:
+            return None
+        vs = self.sessions.verify_session(morsel.value, expected_purpose="vault_unlock")
+        if not vs:
+            return None
+        if (
+            int(vs.get("uid", -1)) != int(active_sess["uid"])
+            or str(vs.get("spc", "")) != str(active_sess["spc"])
+            or int(vs.get("ver", -1)) != int(acct["token_version"])
+        ):
+            return None
+        return vs
+
+    def _require_unlocked_vault(self) -> tuple[dict[str, Any], dict[str, Any], Database] | None:
+        ip = self._client_ip()
+        sess = self._current_session()
+        if not sess:
+            self._send_json(
+                HTTPStatus.UNAUTHORIZED,
+                {"error": "Sign in to your private profile first.", "requires_auth": True},
+            )
+            return None
+        acct = self.auth.get_account_by_id(int(sess["uid"]))
+        if not acct:
+            self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Account unavailable.", "requires_auth": True})
+            return None
+        if not acct.get("totp_enabled"):
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "error": "Enable Microsoft Authenticator Two-Factor Authentication (2FA) before accessing Confidential Documents.",
+                    "requires_2fa_setup": True,
+                },
+            )
+            return None
+        if not self._current_vault_unlock(sess):
+            self.db.log_audit("VAULT_2FA_GUARD", "DENY_LOCKED_VAULT_ACCESS", str(acct["username"]), ip, "403_LOCKED")
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "error": "Confidential Vault is locked. Verify BOTH your password and Microsoft Authenticator 6-digit code to unlock.",
+                    "requires_vault_unlock": True,
+                },
+            )
+            return None
+        user_db = get_database_for_space(str(sess["spc"]), self.db)
+        return sess, acct, user_db
 
     def _active_db_or_forbid(
         self,
@@ -260,6 +323,7 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
         body: Any = None,
         is_sensitive: bool = False,
         is_auth: bool = False,
+        allow_pdf: bool = False,
     ) -> bool:
         ip = self._client_ip()
         quarantined, q_retry = self.limiter.is_quarantined(ip)
@@ -285,7 +349,7 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
             )
             return False
 
-        blocked, rule_id, reason = self.waf.inspect_request(path, query_str, body, headers=self.headers)
+        blocked, rule_id, reason = self.waf.inspect_request(path, query_str, body, headers=self.headers, allow_pdf=allow_pdf)
         if blocked:
             incident_id = f"WAF-{secrets.token_hex(4).upper()}"
             just_quarantined = self.limiter.record_threat_strike(ip)
@@ -362,8 +426,8 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
         except (ValueError, json.JSONDecodeError) as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return
-        is_auth = path.startswith("/api/auth/")
-        sensitive = path in (
+        is_auth = path.startswith("/api/auth/") or path == "/api/vault/unlock"
+        sensitive = is_auth or path.startswith("/api/vault/") or path in (
             "/api/sos",
             "/api/sos/resolve",
             "/api/sos/cancel-countdown",
@@ -374,8 +438,16 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
             "/api/demo/reset",
             "/api/security/verify-chain",
             "/api/workspaces/create",
+            "/api/assistant/chat",
         )
-        if not self._check_rate_and_waf(path, query_str, body, is_sensitive=sensitive, is_auth=is_auth):
+        if not self._check_rate_and_waf(
+            path,
+            query_str,
+            body,
+            is_sensitive=sensitive,
+            is_auth=is_auth,
+            allow_pdf=(path == "/api/vault/documents"),
+        ):
             return
         if not self._verify_csrf(path):
             return
@@ -423,7 +495,7 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
         if path == "/api/auth/me":
             sess = self._current_session()
             if not sess:
-                self._send_json(HTTPStatus.OK, {"authenticated": False, "user": None})
+                self._send_json(HTTPStatus.OK, {"authenticated": False, "user": None, "vault_unlocked": False})
                 return
             acct = self.auth.get_account_by_id(int(sess["uid"]))
             user_info = acct or {
@@ -431,8 +503,64 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
                 "username": sess["usr"],
                 "display_name": sess["usr"],
                 "space_id": sess["spc"],
+                "totp_enabled": False,
             }
-            self._send_json(HTTPStatus.OK, {"authenticated": True, "user": user_info})
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "authenticated": True,
+                    "user": user_info,
+                    "vault_unlocked": bool(self._current_vault_unlock(sess)),
+                },
+            )
+            return
+
+        if path == "/api/vault/status":
+            sess = self._current_session()
+            if not sess:
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"authenticated": False, "totp_enabled": False, "vault_unlocked": False, "doc_count": 0},
+                )
+                return
+            acct = self.auth.get_account_by_id(int(sess["uid"]))
+            user_db = get_database_for_space(str(sess["spc"]), self.db)
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "authenticated": True,
+                    "totp_enabled": bool(acct and acct.get("totp_enabled")),
+                    "vault_unlocked": bool(self._current_vault_unlock(sess)),
+                    "doc_count": user_db.count_confidential_documents(),
+                },
+            )
+            return
+
+        if path == "/api/vault/documents":
+            ctx_vault = self._require_unlocked_vault()
+            if ctx_vault is None:
+                return
+            _, acct, user_db = ctx_vault
+            docs = user_db.list_confidential_documents(self.vault_cipher)
+            user_db.log_audit("VAULT_2FA_GUARD", "LIST_CONFIDENTIAL_DOCS", acct["username"], self._client_ip(), "OK")
+            self._send_json(HTTPStatus.OK, {"documents": docs})
+            return
+
+        if path == "/api/vault/documents/view":
+            ctx_vault = self._require_unlocked_vault()
+            if ctx_vault is None:
+                return
+            _, acct, user_db = ctx_vault
+            raw_id = query.get("id", [""])[0].strip()
+            if not raw_id.isdigit():
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Valid document id is required."})
+                return
+            doc = user_db.get_confidential_document(self.vault_cipher, int(raw_id))
+            if doc is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Document not found."})
+                return
+            user_db.log_audit("VAULT_2FA_GUARD", "READ_CONFIDENTIAL_DOC", doc["doc_ref"], self._client_ip(), "OK")
+            self._send_json(HTTPStatus.OK, {"document": doc})
             return
 
         db = self._active_db_or_forbid(query=query)
@@ -446,8 +574,9 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
                 HTTPStatus.OK,
                 {
                     "workspace_id": db.space_id,
-                    "waf_rules_count": len(WAF_SIGNATURES) + 3,
+                    "waf_rules_count": len(WAF_SIGNATURES) + 4,
                     "waf_categories": [r[0] for r in WAF_SIGNATURES] + [
+                        "AI_PROMPT_INJECTION",
                         "MALWARE_UPLOAD_GUARD",
                         "HEADER_INJECTION_CRLF",
                         "JSON_DOS_LIMIT",
@@ -460,7 +589,7 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
                     },
                     "headers_enforced": list(build_security_headers().keys()),
                     "csrf_protection": "HMAC-SHA256 + SameSite=Strict HttpOnly Cookie + Origin Check",
-                    "profile_isolation": "PBKDF2-SHA256 (200k) + HMAC HttpOnly Session + Strict Anti-IDOR",
+                    "profile_isolation": "PBKDF2-SHA256 (200k) + Microsoft Authenticator 2FA + Encrypt-then-MAC Vault",
                     "audit_chain": chain,
                     "recent_audit_logs": bundle["audit_logs"],
                 },
@@ -606,6 +735,27 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
                 self._send_json(code, {"error": msg})
                 return
             user = out["user"]
+            if out.get("requires_2fa"):
+                pre_tok = self.sessions.issue_session(
+                    user["id"],
+                    user["username"],
+                    user["space_id"],
+                    user["token_version"],
+                    ttl_seconds=300,
+                    purpose="pre_2fa",
+                )
+                self.db.log_audit("AUTH_GUARD", "LOGIN_2FA_CHALLENGE", user["username"], ip, "PENDING_TOTP")
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "authenticated": False,
+                        "requires_2fa": True,
+                        "pre_auth_token": pre_tok,
+                        "username": user["username"],
+                        "message": msg,
+                    },
+                )
+                return
             sess_tok = self.sessions.issue_session(user["id"], user["username"], user["space_id"], user["token_version"])
             self.db.log_audit("AUTH_GUARD", "LOGIN_SUCCESS", user["username"], ip, "OK")
             self._send_json(
@@ -615,13 +765,179 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if path == "/api/auth/logout":
-            self.db.log_audit("AUTH_GUARD", "LOGOUT_SESSION", "session", ip, "CLEARED")
+        if path == "/api/auth/login-2fa":
+            pre_tok = str(body.get("pre_auth_token", "")).strip()
+            totp_code = str(body.get("totp_code", "")).strip()
+            pre = self.sessions.verify_session(pre_tok, expected_purpose="pre_2fa")
+            if not pre:
+                self.limiter.record_threat_strike(ip)
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "2FA login session expired. Enter username and password again."})
+                return
+            ok, msg, code, out = self.auth.verify_user_totp(int(pre["uid"]), totp_code, self.vault_cipher)
+            if not ok:
+                self.limiter.record_threat_strike(ip)
+                self.db.log_audit("AUTH_2FA", "LOGIN_2FA_FAILED", str(pre["usr"]), ip, f"{code}_DENIED")
+                self._send_json(code, {"error": msg})
+                return
+            user = out["user"]
+            sess_tok = self.sessions.issue_session(user["id"], user["username"], user["space_id"], user["token_version"])
+            self.db.log_audit("AUTH_2FA", "LOGIN_2FA_VERIFIED", user["username"], ip, "OK")
             self._send_json(
                 HTTPStatus.OK,
-                {"authenticated": False, "logged_out": True},
-                extra_headers={"Set-Cookie": f"rc_auth_session=; {self._cookie_suffix()}; Max-Age=0"},
+                {"authenticated": True, "user": user, "message": "Signed in with Microsoft Authenticator 2FA!"},
+                extra_headers={"Set-Cookie": f"rc_auth_session={sess_tok}; {self._cookie_suffix()}; Max-Age=86400"},
             )
+            return
+
+        if path == "/api/auth/2fa/setup":
+            sess = self._current_session()
+            if not sess:
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Sign in first to enable Microsoft Authenticator 2FA."})
+                return
+            ok, msg, code, out = self.auth.setup_totp(int(sess["uid"]), str(body.get("password", "")), self.vault_cipher)
+            if not ok:
+                self.limiter.record_threat_strike(ip)
+                self._send_json(code, {"error": msg})
+                return
+            qr_svg = generate_qr_svg(out["otpauth_uri"], module_px=5, quiet_zone=3)
+            self.db.log_audit("AUTH_2FA", "INITIATE_2FA_SETUP", str(sess["usr"]), ip, "PENDING")
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "message": msg,
+                    "otpauth_uri": out["otpauth_uri"],
+                    "secret_manual": out["secret_manual"],
+                    "qr_svg": qr_svg,
+                },
+            )
+            return
+
+        if path == "/api/auth/2fa/confirm":
+            sess = self._current_session()
+            if not sess:
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Sign in first."})
+                return
+            ok, msg, code, out = self.auth.confirm_totp(int(sess["uid"]), str(body.get("totp_code", "")), self.vault_cipher)
+            if not ok:
+                self.limiter.record_threat_strike(ip)
+                self._send_json(code, {"error": msg})
+                return
+            self.db.log_audit("AUTH_2FA", "ENABLE_MICROSOFT_AUTHENTICATOR_2FA", str(sess["usr"]), ip, "ACTIVE")
+            self._send_json(HTTPStatus.OK, {"ok": True, "message": msg, "user": out["user"]})
+            return
+
+        if path == "/api/auth/2fa/disable":
+            sess = self._current_session()
+            if not sess:
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Sign in first."})
+                return
+            ok, msg, code, out = self.auth.disable_totp(
+                int(sess["uid"]),
+                str(body.get("password", "")),
+                str(body.get("totp_code", "")),
+                self.vault_cipher,
+            )
+            if not ok:
+                self.limiter.record_threat_strike(ip)
+                self._send_json(code, {"error": msg})
+                return
+            self.db.log_audit("AUTH_2FA", "DISABLE_2FA", str(sess["usr"]), ip, "DISABLED")
+            self.send_response(HTTPStatus.OK)
+            raw = json.dumps({"ok": True, "message": msg, "user": out["user"]}, ensure_ascii=False, indent=2).encode("utf-8")
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Set-Cookie", f"rc_vault_unlock=; {self._cookie_suffix()}; Max-Age=0")
+            self._apply_common_headers()
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+
+        if path == "/api/auth/logout":
+            self.db.log_audit("AUTH_GUARD", "LOGOUT_SESSION", "session", ip, "CLEARED")
+            raw = json.dumps({"authenticated": False, "logged_out": True}, ensure_ascii=False, indent=2).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Set-Cookie", f"rc_auth_session=; {self._cookie_suffix()}; Max-Age=0")
+            self.send_header("Set-Cookie", f"rc_vault_unlock=; {self._cookie_suffix()}; Max-Age=0")
+            self._apply_common_headers()
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+
+        if path == "/api/vault/unlock":
+            sess = self._current_session()
+            if not sess:
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Sign in to your private profile first.", "requires_auth": True})
+                return
+            ok, msg, code, out = self.auth.verify_password_and_totp(
+                int(sess["uid"]),
+                str(body.get("password", "")),
+                str(body.get("totp_code", "")),
+                self.vault_cipher,
+            )
+            if not ok:
+                self.limiter.record_threat_strike(ip)
+                self.db.log_audit("VAULT_2FA_GUARD", "UNLOCK_FAILED", str(sess["usr"]), ip, f"{code}_DENIED")
+                self._send_json(code, {"error": msg, **out})
+                return
+            user = out["user"]
+            v_tok = self.sessions.issue_session(
+                user["id"],
+                user["username"],
+                user["space_id"],
+                user["token_version"],
+                ttl_seconds=900,
+                purpose="vault_unlock",
+            )
+            user_db = get_database_for_space(str(sess["spc"]), self.db)
+            user_db.log_audit("VAULT_2FA_GUARD", "UNLOCK_CONFIDENTIAL_VAULT", user["username"], ip, "UNLOCKED_15M")
+            self._send_json(
+                HTTPStatus.OK,
+                {"vault_unlocked": True, "message": "Confidential Documents Vault unlocked for 15 minutes."},
+                extra_headers={"Set-Cookie": f"rc_vault_unlock={v_tok}; {self._cookie_suffix()}; Max-Age=900"},
+            )
+            return
+
+        if path == "/api/vault/lock":
+            self.db.log_audit("VAULT_2FA_GUARD", "LOCK_CONFIDENTIAL_VAULT", "vault", ip, "LOCKED")
+            self._send_json(
+                HTTPStatus.OK,
+                {"vault_unlocked": False, "message": "Confidential Documents Vault locked."},
+                extra_headers={"Set-Cookie": f"rc_vault_unlock=; {self._cookie_suffix()}; Max-Age=0"},
+            )
+            return
+
+        if path == "/api/vault/documents":
+            ctx_vault = self._require_unlocked_vault()
+            if ctx_vault is None:
+                return
+            _, acct, user_db = ctx_vault
+            try:
+                created_doc = user_db.add_confidential_document(self.vault_cipher, body)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            user_db.log_audit("VAULT_2FA_GUARD", "STORE_CONFIDENTIAL_DOC", f"{created_doc['doc_ref']} ({acct['username']})", ip, "ENCRYPTED_OK")
+            self._send_json(HTTPStatus.CREATED, {"document": created_doc})
+            return
+
+        if path == "/api/vault/documents/delete":
+            ctx_vault = self._require_unlocked_vault()
+            if ctx_vault is None:
+                return
+            _, acct, user_db = ctx_vault
+            doc_id = body.get("id")
+            if not doc_id:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Document id is required."})
+                return
+            ok = user_db.delete_confidential_document(int(doc_id))
+            if ok:
+                user_db.log_audit("VAULT_2FA_GUARD", "DELETE_CONFIDENTIAL_DOC", f"doc_{doc_id} ({acct['username']})", ip, "DELETED")
+            self._send_json(HTTPStatus.OK if ok else HTTPStatus.NOT_FOUND, {"deleted": ok})
             return
 
         if path == "/api/auth/recover":
@@ -942,6 +1258,8 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "message is required"})
                 return
             out = handle_assistant_chat(db, msg, context=body.get("context") or {}, client_ip=ip)
+            if out.get("security_blocked"):
+                self.limiter.record_threat_strike(ip)
             self._send_json(HTTPStatus.OK, out)
             return
 
@@ -1196,4 +1514,5 @@ def create_server(
     )
     server.csrf = CSRFManager()  # type: ignore[attr-defined]
     server.sessions = SessionTokenManager()  # type: ignore[attr-defined]
+    server.vault_cipher = VaultCipher()  # type: ignore[attr-defined]
     return server

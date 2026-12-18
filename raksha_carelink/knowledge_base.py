@@ -17,15 +17,63 @@ SCAM_PATTERNS: list[tuple[str, int, str]] = [
     (r"\.(?:apk|exe|bat|scr|vbs|ps1|msi)\b", 55, "Malicious Executable / .apk Sideloading Trap"),
 ]
 
-SUSPICIOUS_TLDS = (".xyz", ".top", ".tk", ".ml", ".ga", ".cf", ".click", ".info", ".co", ".buzz", ".loan", ".work")
-URL_SHORTENERS = ("bit.ly", "tinyurl.com", "t.co", "cutt.ly", "rb.gy", "is.gd", "shorturl.at", "ow.ly")
-SPOOF_KEYWORDS = ("sbi", "hdfc", "icici", "axis", "abha", "pmjay", "ayushman", "rbi", "police", "kyc", "upi", "uidai", "trai", "customs")
+SUSPICIOUS_TLDS = (
+    ".xyz", ".top", ".tk", ".ml", ".ga", ".cf", ".click", ".info", ".co", ".buzz", ".loan", ".work",
+    ".online", ".site", ".vip", ".shop", ".live", ".club", ".icu", ".rest", ".support",
+)
+URL_SHORTENERS = ("bit.ly", "tinyurl.com", "t.co", "cutt.ly", "rb.gy", "is.gd", "shorturl.at", "ow.ly", "rebrand.ly")
+SPOOF_KEYWORDS = (
+    "sbi", "hdfc", "icici", "axis", "abha", "pmjay", "ayushman", "rbi", "police", "kyc", "upi",
+    "uidai", "trai", "customs", "paytm", "phonepe", "gpay", "amazon", "flipkart", "irctc",
+    "indiapost", "epfo", "incometax", "parivahan", "challan", "refund", "reward", "prize", "claim",
+)
+SUSPICIOUS_URL_PATH_KEYWORDS = (
+    "login", "signin", "verify", "kyc", "claim", "reward", "prize", "refund", "update",
+    "account", "wallet", "bonus", "gift", "offer", "unlock", "suspend", "appeal",
+)
+BRAND_OFFICIAL_DOMAINS: dict[str, tuple[str, ...]] = {
+    "sbi": ("sbi.co.in", "onlinesbi.sbi"),
+    "hdfc": ("hdfcbank.com",),
+    "icici": ("icicibank.com",),
+    "axis": ("axisbank.com",),
+    "rbi": ("rbi.org.in",),
+    "paytm": ("paytm.com",),
+    "phonepe": ("phonepe.com",),
+    "gpay": ("pay.google.com", "google.com"),
+    "amazon": ("amazon.in", "amazon.com"),
+    "flipkart": ("flipkart.com",),
+    "uidai": ("uidai.gov.in",),
+    "aadhaar": ("uidai.gov.in",),
+    "abha": ("abdm.gov.in", "nha.gov.in"),
+    "ayushman": ("pmjay.gov.in", "nha.gov.in"),
+    "pmjay": ("pmjay.gov.in", "nha.gov.in"),
+    "indiapost": ("indiapost.gov.in",),
+    "irctc": ("irctc.co.in",),
+    "epfo": ("epfindia.gov.in",),
+    "incometax": ("incometax.gov.in",),
+    "parivahan": ("parivahan.gov.in",),
+    "cybercrime": ("cybercrime.gov.in",),
+    "npci": ("npci.org.in",),
+}
 OFFICIAL_DOMAINS = (
     "sbi.co.in",
     "onlinesbi.sbi",
     "hdfcbank.com",
     "icicibank.com",
     "axisbank.com",
+    "rbi.org.in",
+    "paytm.com",
+    "phonepe.com",
+    "pay.google.com",
+    "google.com",
+    "amazon.in",
+    "amazon.com",
+    "flipkart.com",
+    "irctc.co.in",
+    "indiapost.gov.in",
+    "epfindia.gov.in",
+    "incometax.gov.in",
+    "parivahan.gov.in",
     "abdm.gov.in",
     "nha.gov.in",
     "pmjay.gov.in",

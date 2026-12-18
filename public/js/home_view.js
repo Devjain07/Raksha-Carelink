@@ -26,6 +26,7 @@ export function renderHomeView(container, bundle, ctx) {
           <button class="btn btn-outline btn-lg" data-nav="raksha" type="button">Check Scam / Offline SOS</button>
           <button class="btn btn-teal btn-lg" data-nav="monitor" type="button">Live Mobile Monitor</button>
           <button class="btn btn-dark btn-lg" data-nav="referral" type="button">PHC → Hospital &amp; 108 Beds</button>
+          <button class="btn btn-outline btn-lg" data-nav="vault" type="button">Confidential Docs (2FA)</button>
           <button class="btn btn-outline btn-lg" id="home-auth-btn" type="button">${ctx.authUser ? "My Private Vault" : "Private Profile Sign In"}</button>
           <button class="btn btn-outline btn-lg" id="home-setup-btn" type="button">Personalize Profile</button>
           <button class="btn btn-outline btn-lg" id="home-space-btn" type="button">Pair Phone / Family Space</button>

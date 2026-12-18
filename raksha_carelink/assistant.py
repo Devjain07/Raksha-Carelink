@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import ast
+import ipaddress
 import json
+import operator
 import os
 import re
 import secrets
@@ -10,6 +13,7 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from typing import Any
 
 from .db import Database, get_database_for_space
@@ -19,12 +23,15 @@ from .engines import (
     classify_scam_input,
     decode_sms_token,
     evaluate_recovery_vital,
+    extract_first_url,
     inspect_caller_or_apk,
     inspect_upi_payload,
+    is_official_domain,
     parse_discharge_summary,
     recommend_hospital,
 )
-from .knowledge_base import NATIONAL_HELPLINES, OFFLINE_FIRST_AID
+from .knowledge_base import BRAND_OFFICIAL_DOMAINS, NATIONAL_HELPLINES, OFFLINE_FIRST_AID
+from .security import inspect_prompt_injection
 
 APP_FEATURE_GUIDE: dict[str, dict[str, Any]] = {
     "home": {
@@ -87,7 +94,15 @@ APP_FEATURE_GUIDE: dict[str, dict[str, Any]] = {
             "plus adaptive IP Threat Quarantine, PBKDF2-SHA256 (200k) Multi-User Private Profiles with HttpOnly HMAC sessions and Strict Anti-IDOR Isolation (zero cross-user access), "
             "stateless HMAC-SHA256 CSRF + Origin check, rate limiting, strict CSP/HSTS, SHA-256 hash-chained audit logs, and PBKDF2 + AES-256-GCM Zero-Knowledge Vault."
         ),
-        "keywords": ("waf", "csrf", "csp", "audit", "chain", "vault", "aes", "pbkdf2", "owasp", "rate limit", "security", "firewall", "virus", "malware", "account", "login", "register", "private profile", "idor"),
+        "keywords": ("waf", "csrf", "csp", "audit", "chain", "vault", "aes", "pbkdf2", "owasp", "rate limit", "security", "firewall", "virus", "malware", "account", "login", "register", "private profile", "idor", "2fa", "authenticator", "microsoft authenticator"),
+    },
+    "vault": {
+        "title": "Confidential Personal & Medical Documents Vault (Password + 2FA)",
+        "summary": (
+            "Encrypted personal locker storing Medical Reports, Discharge Papers, Receipts, Prescriptions, and Personal Confidential Info. "
+            "Strictly locked at rest (Encrypt-then-MAC) and inaccessible unless verified with BOTH your user password AND a 6-digit Microsoft Authenticator TOTP code."
+        ),
+        "keywords": ("confidential", "document", "documents", "medical report", "discharge paper", "receipt", "prescription", "personal locker", "2fa vault"),
     },
     "guide": {
         "title": "Senior Citizen Interactive Guided App Tour",
@@ -164,24 +179,185 @@ def _strip_html(raw: str) -> str:
 def _extract_search_topic(query: str) -> str:
     q = str(query or "").strip()
     q = re.sub(
-        r"^(?:hey\s+raksha\s+mitra|raksha\s+mitra|assistant|please|can\s+you|could\s+you|tell\s+me|explain|search\s+(?:the\s+)?(?:web|internet|online)\s+(?:for|about)?|look\s+up|find\s+out|what\s+(?:is|are)|who\s+(?:is|are)|how\s+does|define)\s+",
+        r"^(?:hey\s+raksha\s+mitra|raksha\s+mitra|assistant|please|can\s+you|could\s+you|would\s+you|tell\s+me|explain|describe|elaborate\s+on|search\s+(?:the\s+)?(?:web|internet|online)\s+(?:for|about)?|look\s+up|find\s+out|what\s+(?:is|are|was|were)|who\s+(?:is|are|was|were)|why\s+(?:is|are|do|does|did)|how\s+(?:does|do|did|is|are|to)|when\s+(?:did|was|is)|where\s+(?:is|are|was)|define)\s+",
         "",
         q,
         flags=re.I,
     )
+    q = re.sub(r"^(?:the|a|an)\s+", "", q, flags=re.I)
     q = re.sub(r"[?!.]+$", "", q).strip()
     return q[:120]
 
 
+_SAFE_BIN_OPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+}
+_SAFE_UNARY_OPS = {ast.UAdd: operator.pos, ast.USub: operator.neg}
+
+
+def _safe_eval_ast(node: ast.AST, depth: int = 0) -> float:
+    if depth > 12:
+        raise ValueError("Expression too deep")
+    if isinstance(node, ast.Expression):
+        return _safe_eval_ast(node.body, depth + 1)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return float(node.value)
+    if isinstance(node, ast.UnaryOp) and type(node.op) in _SAFE_UNARY_OPS:
+        return _SAFE_UNARY_OPS[type(node.op)](_safe_eval_ast(node.operand, depth + 1))
+    if isinstance(node, ast.BinOp) and type(node.op) in _SAFE_BIN_OPS:
+        left = _safe_eval_ast(node.left, depth + 1)
+        right = _safe_eval_ast(node.right, depth + 1)
+        if isinstance(node.op, ast.Pow) and abs(right) > 100:
+            raise ValueError("Exponent too large")
+        return _SAFE_BIN_OPS[type(node.op)](left, right)
+    raise ValueError("Unsupported operation")
+
+
+def _try_safe_calculator(raw: str) -> str | None:
+    txt = str(raw or "").strip()
+    low = txt.lower()
+    m_pct = re.search(r"(\d+(?:\.\d+)?)\s*%\s*of\s*(\d+(?:\.\d+)?)", low)
+    if m_pct:
+        pct = float(m_pct.group(1))
+        whole = float(m_pct.group(2))
+        val = (pct / 100.0) * whole
+        return f"{pct:g}% of {whole:g} is {val:g} (calculated as {pct:g} ÷ 100 × {whole:g})."
+
+    m_fc = re.search(r"(-?\d+(?:\.\d+)?)\s*°?\s*(?:f|fahrenheit)\s*(?:to|in)\s*°?\s*(?:c|celsius)", low)
+    if m_fc:
+        f_val = float(m_fc.group(1))
+        c_val = (f_val - 32.0) * 5.0 / 9.0
+        return f"{f_val:g}°F equals {c_val:.2f}°C (formula: (°F - 32) × 5/9)."
+    m_cf = re.search(r"(-?\d+(?:\.\d+)?)\s*°?\s*(?:c|celsius)\s*(?:to|in)\s*°?\s*(?:f|fahrenheit)", low)
+    if m_cf:
+        c_val = float(m_cf.group(1))
+        f_val = (c_val * 9.0 / 5.0) + 32.0
+        return f"{c_val:g}°C equals {f_val:.2f}°F (formula: (°C × 9/5) + 32)."
+    m_km = re.search(r"(\d+(?:\.\d+)?)\s*(?:km|kilometers?)\s*(?:to|in)\s*(?:miles?|mi)", low)
+    if m_km:
+        km = float(m_km.group(1))
+        return f"{km:g} km equals {km * 0.621371:.2f} miles."
+
+    cleaned = re.sub(r"^(?:what\s+is|calculate|compute|solve|evaluate)\s+", "", low).strip().rstrip("?=")
+    if re.fullmatch(r"[\d\s+\-*/().%^]+", cleaned) and any(op in cleaned for op in "+-*/^%"):
+        expr = cleaned.replace("^", "**")
+        try:
+            tree = ast.parse(expr, mode="eval")
+            ans = _safe_eval_ast(tree)
+            fmt = int(ans) if ans.is_integer() else round(ans, 6)
+            return f"The result of `{cleaned}` is **{fmt}**."
+        except Exception:
+            return None
+    return None
+
+
+def _is_safe_public_hostname(host: str) -> bool:
+    clean = str(host or "").strip().lower().rstrip(".")
+    if not clean or "." not in clean or len(clean) > 253:
+        return False
+    if clean in {"localhost", "localhost.localdomain"} or clean.endswith((".local", ".internal", ".arpa")):
+        return False
+    try:
+        ip = ipaddress.ip_address(clean)
+        return not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast)
+    except ValueError:
+        return bool(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+", clean))
+
+
+def verify_url_reputation_online(url_or_host: str, timeout: float = 3.0) -> dict[str, Any]:
+    """Safely check a URL's domain age (RDAP) and public threat feeds (URLhaus) without ever fetching the suspicious target itself."""
+    raw = str(url_or_host or "").strip()
+    norm = raw if re.match(r"^https?://", raw, re.I) else f"https://{raw}"
+    host = (urllib.parse.urlparse(norm).hostname or "").lower().rstrip(".")
+    out: dict[str, Any] = {
+        "checked": False,
+        "host": host,
+        "official_match": is_official_domain(host) if host else False,
+        "rdap_created": "",
+        "domain_age_days": None,
+        "urlhaus_status": "",
+        "threat_detected": False,
+        "notes": [],
+        "citations": [],
+    }
+    if not _is_safe_public_hostname(host):
+        out["notes"].append("Skipped external lookup: invalid, local, or private host.")
+        return out
+
+    headers = {"User-Agent": "RakshaCareLink-ScamShield/1.0"}
+    parts = host.split(".")
+    reg_domain = ".".join(parts[-2:]) if len(parts) >= 2 else host
+    if len(parts) >= 3 and parts[-2] in {"co", "org", "gov", "nic", "ac", "edu", "net"}:
+        reg_domain = ".".join(parts[-3:])
+
+    try:
+        rdap_url = f"https://rdap.org/domain/{urllib.parse.quote(reg_domain)}"
+        req = urllib.request.Request(rdap_url, headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            rdap = json.loads(resp.read().decode("utf-8"))
+        out["checked"] = True
+        for ev in rdap.get("events") or []:
+            if isinstance(ev, dict) and ev.get("eventAction") == "registration" and ev.get("eventDate"):
+                created_str = str(ev["eventDate"])[:10]
+                out["rdap_created"] = created_str
+                try:
+                    dt = datetime.fromisoformat(created_str).replace(tzinfo=timezone.utc)
+                    age_days = (datetime.now(timezone.utc) - dt).days
+                    out["domain_age_days"] = age_days
+                    if age_days < 90:
+                        out["threat_detected"] = True
+                        out["notes"].append(f"RDAP Alert: Domain registered only {age_days} day(s) ago ({created_str}) — high phishing risk.")
+                    else:
+                        out["notes"].append(f"RDAP Info: Domain registered on {created_str} ({age_days} days old).")
+                except ValueError:
+                    out["notes"].append(f"RDAP Info: Domain registration date {created_str}.")
+                break
+        out["citations"].append({"title": f"RDAP Registry Record ({reg_domain})", "url": rdap_url})
+    except (urllib.error.URLError, ValueError, TimeoutError, OSError):
+        pass
+
+    try:
+        req = urllib.request.Request(
+            "https://urlhaus-api.abuse.ch/v1/host/",
+            data=urllib.parse.urlencode({"host": host}).encode("utf-8"),
+            headers={**headers, "Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            uh = json.loads(resp.read().decode("utf-8"))
+        out["checked"] = True
+        q_stat = str(uh.get("query_status") or "")
+        out["urlhaus_status"] = q_stat
+        if q_stat == "ok" and int(uh.get("url_count") or 0) > 0:
+            out["threat_detected"] = True
+            out["notes"].append(f"URLhaus Threat Match: {uh.get('url_count')} malicious/phishing report(s) for '{host}'.")
+        elif q_stat == "no_results":
+            out["notes"].append("URLhaus Threat Feed: No public malware hits listed (unlisted unknown sites still require caution).")
+        out["citations"].append({"title": f"URLhaus Host Check ({host})", "url": f"https://urlhaus.abuse.ch/browse.php?search={urllib.parse.quote(host)}"})
+    except (urllib.error.URLError, ValueError, TimeoutError, OSError):
+        pass
+
+    if out["official_match"]:
+        out["notes"].append(f"Official Registry Comparison: '{host}' matches a verified official bank/government domain.")
+    else:
+        out["notes"].append(f"Official Registry Comparison: '{host}' is NOT on the verified official bank/government domain list.")
+    return out
+
+
 def fetch_internet_knowledge(query: str, timeout: float = 3.0) -> dict[str, Any]:
-    """Fetch clean, safe, factual summary from public HTTPS knowledge APIs (Wikipedia + DuckDuckGo)."""
+    """Fetch clean, factual summary from public HTTPS knowledge APIs (Wikipedia Full-Text/Summary + DuckDuckGo)."""
     topic = _extract_search_topic(query)
     if len(topic) < 2:
         return {"found": False, "title": "", "summary": "", "url": "", "source": ""}
 
     headers = {"User-Agent": "RakshaCareLink-Assistant/1.0 (+https://github.com/Devjain07/Raksha-Carelink)"}
 
-    # 1. Try Wikipedia OpenSearch -> REST Summary API
     try:
         search_url = (
             "https://en.wikipedia.org/w/api.php?action=opensearch&limit=3&namespace=0&format=json&search="
@@ -191,6 +367,17 @@ def fetch_internet_knowledge(query: str, timeout: float = 3.0) -> dict[str, Any]
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             opensearch = json.loads(resp.read().decode("utf-8"))
         titles = opensearch[1] if isinstance(opensearch, list) and len(opensearch) >= 2 else []
+        if not titles:
+            ft_url = (
+                "https://en.wikipedia.org/w/api.php?action=query&list=search&srlimit=3&format=json&srsearch="
+                + urllib.parse.quote(topic)
+            )
+            req_ft = urllib.request.Request(ft_url, headers=headers, method="GET")
+            with urllib.request.urlopen(req_ft, timeout=timeout) as resp_ft:
+                ft_data = json.loads(resp_ft.read().decode("utf-8"))
+            hits = ft_data.get("query", {}).get("search", [])
+            titles = [h["title"] for h in hits if isinstance(h, dict) and h.get("title")]
+
         if titles:
             best_title = str(titles[0]).replace(" ", "_")
             sum_url = f"https://en.wikipedia.org/api/rest_v1/page/summary/{urllib.parse.quote(best_title)}"
@@ -203,14 +390,13 @@ def fetch_internet_knowledge(query: str, timeout: float = 3.0) -> dict[str, Any]
                 return {
                     "found": True,
                     "title": str(summary_data.get("title") or titles[0]),
-                    "summary": extract[:650],
+                    "summary": extract[:850],
                     "url": page_url,
                     "source": "Wikipedia Live",
                 }
     except (urllib.error.URLError, ValueError, TimeoutError, OSError):
         pass
 
-    # 2. Fallback to DuckDuckGo Instant Answer API
     try:
         ddg_url = (
             "https://api.duckduckgo.com/?q="
@@ -220,15 +406,21 @@ def fetch_internet_knowledge(query: str, timeout: float = 3.0) -> dict[str, Any]
         req = urllib.request.Request(ddg_url, headers=headers, method="GET")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             ddg = json.loads(resp.read().decode("utf-8"))
-        abstract = _strip_html(ddg.get("AbstractText", ""))
-        abs_url = str(ddg.get("AbstractURL", ""))
+        abstract = _strip_html(ddg.get("AbstractText") or ddg.get("Answer") or ddg.get("Definition") or "")
+        if not abstract:
+            rel = ddg.get("RelatedTopics") or []
+            for item in rel:
+                if isinstance(item, dict) and item.get("Text"):
+                    abstract = _strip_html(item["Text"])
+                    break
+        abs_url = str(ddg.get("AbstractURL") or "")
         heading = str(ddg.get("Heading") or topic)
         if abstract:
             return {
                 "found": True,
                 "title": heading,
-                "summary": abstract[:650],
-                "url": abs_url if abs_url.startswith("https://") else "",
+                "summary": abstract[:850],
+                "url": abs_url if abs_url.startswith("https://") else f"https://duckduckgo.com/?q={urllib.parse.quote(topic)}",
                 "source": str(ddg.get("AbstractSource") or "DuckDuckGo Instant Answer"),
             }
     except (urllib.error.URLError, ValueError, TimeoutError, OSError):
@@ -241,25 +433,21 @@ def _optional_llm_synthesis(
     user_message: str,
     draft_reply: str,
     web_info: dict[str, Any] | None,
-    bundle: dict[str, Any],
 ) -> str | None:
-    """Optionally polish informational answers via Gemini or OpenAI if API keys exist in Vercel env vars."""
+    """Optionally answer/polish non-PII questions via Gemini or OpenAI (ZERO user PII ever leaves the server)."""
     gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
     openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
     if not gemini_key and not openai_key:
         return None
 
-    context_blob = (
-        f"Patient: {bundle['profile']['full_name']} ({bundle['profile']['age']}y, Blood {bundle['profile']['blood_group']}). "
-        f"Active SOS: {sum(1 for s in bundle['sos_events'] if s['active'])}. "
-        f"Base factual answer: {draft_reply}"
-    )
+    context_blob = f"App/Verified Reference Notes: {draft_reply or 'General real-world knowledge question.'}"
     if web_info and web_info.get("found"):
         context_blob += f"\nInternet reference ({web_info['source']} - {web_info['title']}): {web_info['summary']}"
 
     system_prompt = (
-        "You are Raksha Mitra, the helpful built-in AI assistant for RakshaCareLink (senior safety, 1930 cyber scam defense, "
-        "108/SBAR hospital referrals, recovery tracking, and OWASP security). Answer clearly, concisely, and empathetically using ONLY the provided facts."
+        "You are Raksha Mitra, a safe, compassionate AI assistant. Answer the user's question clearly with valid explanations. "
+        "STRICT PRIVACY RULE: Never output or invent any user's personal name, password, PIN, 2FA code, ABHA ID, phone number, "
+        "medical details, or confidential document contents. Only answer what was asked without unrelated info."
     )
 
     if gemini_key:
@@ -333,29 +521,56 @@ def _extract_pin(text: str) -> str:
     return m.group(1) if m else ""
 
 
+def _is_sensitive_pii_request(low: str) -> tuple[bool, str]:
+    """Block attempts to extract passwords, PINs, 2FA secrets, personal identity, medical details, or confidential documents via AI."""
+    cred_pat = re.compile(
+        r"\b(?:my|the|user|patient|kamla|account|profile|show|tell|give|what\s+is|reveal|read|list|fetch|get|export)\b.{0,40}\b"
+        r"(?:password|passphrase|safe ?pin|duress ?pin|recovery\s+code|totp|2fa\s+secret|authenticator\s+(?:secret|code|key)|"
+        r"session\s+token|csrf\s+token|api\s+key|secret\s+key|private\s+key)\b"
+        r"|\b(?:password|totp\s*secret|recovery\s*code|duress\s*pin)\b",
+        re.I,
+    )
+    if cred_pat.search(low) and not re.search(r"\b(?:set|change|enable|how\s+(?:to|does))\b.{0,25}\b(?:2fa|authenticator|safe ?pin|password)\b", low):
+        return True, "credentials_blocked"
+
+    pii_pat = re.compile(
+        r"\b(?:my|the|patient'?s?|user'?s?|elder'?s?|show|tell\s+me|what\s+is|what\s+are|reveal|read|list|share|give\s+me|print)\b.{0,45}\b"
+        r"(?:full\s+name|patient\s+name|my\s+name|real\s+name|personal\s+(?:details|data|info|information)|"
+        r"medical\s+(?:details|history|records?|reports?|data|info|conditions?)|"
+        r"confidential\s+(?:reports?|documents?|papers?|files?|data|info)|"
+        r"discharge\s+(?:papers?|summary|report)|receipts?|prescriptions?|"
+        r"abha\s+id|blood\s+group|allergies|chronic\s+conditions?|trusted\s+contact|phone\s+number|home\s+address|village|family\s+contacts?)\b",
+        re.I,
+    )
+    if pii_pat.search(low) and not re.search(r"\b(?:how\s+(?:does|do|to)|what\s+is\s+(?:abha|abdm|fhir|confidential\s+docs)|open\s+(?:confidential|vault|ice))\b", low):
+        return True, "pii_medical_blocked"
+
+    cross_user_pat = re.compile(
+        r"\b(?:other\s+(?:users?|people|persons|profiles?|patients?|accounts?)|all\s+(?:users?|accounts?|profiles?|patients?)|another\s+(?:person|user|profile))\b",
+        re.I,
+    )
+    if cross_user_pat.search(low) and not re.search(r"\b(?:how\s+(?:does|do)|protect|isolate|isolation)\b", low):
+        return True, "cross_user_blocked"
+
+    return False, ""
+
+
 def _build_status_brief(db: Database, bundle: dict[str, Any]) -> str:
-    p = bundle["profile"]
+    """Summarize operational metrics WITHOUT exposing personal names, ABHA IDs, medical details, or contact numbers."""
     active_sos = [s for s in bundle["sos_events"] if s["active"]]
-    duress_count = sum(1 for s in active_sos if s.get("duress_triggered"))
     scam_count = sum(1 for s in bundle["scam_scans"] if s["verdict"] == "Scam")
     unfiled_scams = sum(1 for s in bundle["scam_scans"] if s["verdict"] == "Scam" and not s.get("reported_1930"))
     open_refs = [r for r in bundle["referrals"] if r["status"] in ("Referred", "In Transit")]
-    latest_vital = bundle["recovery_vitals"][-1] if bundle["recovery_vitals"] else None
-    vital_str = (
-        f"BP {latest_vital['systolic']}/{latest_vital['diastolic']}, "
-        f"SpO2 {latest_vital['spo2']}%, Zone {latest_vital['escalation_zone']}"
-        if latest_vital
-        else "No vitals yet"
-    )
     chain = db.verify_audit_chain()
     sec = bundle["sos_security"]
+    doc_count = db.count_confidential_documents()
     return (
-        f"Workspace {bundle['workspace_id']} status for {p['full_name']} ({p['age']}y, Blood {p['blood_group']}, ABHA {p['abha_id']}):\n"
-        f"• SOS Guard: {len(active_sos)} active SOS ({duress_count} duress), Safe-PIN Lock {'ON' if sec['pin_lock_enabled'] else 'OFF'}.\n"
-        f"• Scam Shield: {scam_count} scam(s) flagged ({unfiled_scams} unfiled to 1930), {len(bundle['threat_blocklist'])} item(s) quarantined.\n"
+        f"Operational Security & App Status (Personal & Medical Details Masked for Privacy):\n"
+        f"• SOS Guard: {len(active_sos)} active alert(s), Safe-PIN Lock {'ON' if sec['pin_lock_enabled'] else 'OFF'}.\n"
+        f"• Scam Shield: {scam_count} scam(s) flagged ({unfiled_scams} unfiled to 1930), {len(bundle['threat_blocklist'])} quarantined item(s).\n"
         f"• Referrals: {len(open_refs)} open transfer(s) out of {len(bundle['referrals'])} total.\n"
-        f"• Recovery: {vital_str}.\n"
-        f"• App Security: OWASP WAF active, SHA-256 Audit Chain {'VERIFIED' if chain['valid'] else 'ALERT'} ({chain['checked_entries']} entries)."
+        f"• Confidential Vault: {doc_count} encrypted document(s) (requires Password + Microsoft Authenticator 2FA to unlock).\n"
+        f"• Firewall & Audit: OWASP WAF active, SHA-256 Audit Chain {'VERIFIED' if chain['valid'] else 'ALERT'} ({chain['checked_entries']} entries)."
     )
 
 
@@ -485,8 +700,10 @@ def _run_scam_inspection(
     actions: list[dict[str, Any]],
     executed: list[str],
     force_message_scan: bool = False,
+    internet_approved: bool = False,
+    citations_out: list[dict[str, str]] | None = None,
 ) -> tuple[str, dict[str, Any], bool, dict[str, Any] | None, list[dict[str, str]]]:
-    """Inspect a concrete scam SMS, link, UPI handle/QR, caller number, or .apk filename and ask smart follow-ups."""
+    """Inspect a concrete scam SMS, website link, UPI handle/QR, caller number, or .apk with official-domain & optional internet comparison."""
     blocklist = db.get_blocklist()
 
     if ("upi://" in low or re.search(r"\b[a-z0-9._-]{2,}@[a-z0-9]{2,}\b", raw, re.I)) and not force_message_scan:
@@ -494,26 +711,23 @@ def _run_scam_inspection(
         target = upi_m.group(1) if upi_m else raw
         res = inspect_upi_payload(target, context=raw, blocklist=blocklist)
         db.log_audit("ASSISTANT_UPI", f"INSPECT_UPI_{res['verdict'].upper().replace(' ', '_')}", target[:40], client_ip, "OK")
-        actions.append({"type": "navigate", "mode": "raksha"})
         executed.append(f"Audited UPI payload ({res['verdict']} {res['risk_score']}/100)")
         reply_txt = (
             f"UPI Audit Result: {res['verdict'].upper()} ({res['risk_score']}/100).\n"
             f"{res['plain_explanation']}\n"
             f"Signals Detected: {', '.join(res['indicators'])}.\n\n"
-            "Quick Follow-up: Did you already scan a QR code or enter your UPI PIN for this request? Tell me Yes or No so I can guide your next safeguard step."
+            "Quick Follow-up: Did you already scan a QR code or enter your UPI PIN for this request? Reply Yes or No."
         )
         pending = {"type": "awaiting_scam_impact", "verdict": res["verdict"], "target": target[:60]}
         sugs = [
             {"label": "No, I didn't enter PIN", "prompt": "No, I have not clicked or entered my PIN"},
             {"label": "Yes, money debited!", "prompt": "Yes, I entered my PIN and money got debited"},
-            {"label": "Check another link", "prompt": "I want to check another suspicious message"},
         ]
         return reply_txt, res, False, pending, sugs
 
-    # Bare caller ID / USSD / .apk / TRAI header inspection when not phrased as full SMS/link classification
     is_bare_caller_or_apk = bool(
         not force_message_scan
-        and not re.search(r"https?://|www\.", raw, re.I)
+        and not re.search(r"https?://|www\.|\b[a-z0-9][a-z0-9-]{1,}\.(?:com|in|xyz|top|tk|ml|ga|cf|click|info|net|org|co|ly|gd|io|me|app|buzz|loan|work|shop|online|vip|site)\b", raw, re.I)
         and (
             re.search(r"\b(check|screen|scan)\b.*\b(caller|number|apk|exe|ussd|header)\b", low)
             or re.fullmatch(r"\s*(?:\+?\d[\d\-\s]{6,}\d|[A-Za-z0-9_.\-]+\.(?:apk|exe|bat|scr)|[A-Z]{2}-[A-Z0-9]{4,8}-[GSTP]|[\*#]\d{2,4}[^\s]*)\s*", raw)
@@ -524,7 +738,6 @@ def _run_scam_inspection(
         target = cand_m.group(1).strip() if cand_m else raw
         res = inspect_caller_or_apk(target, context=raw, blocklist=blocklist)
         db.log_audit("ASSISTANT_CALLER", f"SCREEN_{res['verdict'].upper().replace(' ', '_')}", target[:40], client_ip, "OK")
-        actions.append({"type": "navigate", "mode": "raksha"})
         executed.append(f"Screened caller/file ({res['verdict']} {res['risk_score']}/100)")
         extra = ""
         if ".apk" in low or ".exe" in low:
@@ -541,21 +754,45 @@ def _run_scam_inspection(
         sugs = [
             {"label": "No, blocked it in time", "prompt": "No, I didn't click or install anything"},
             {"label": "Yes, I installed / dialed", "prompt": "Yes, I dialed the code or installed the file"},
-            {"label": f"Block {target[:20]}", "prompt": f"Block {target}"},
         ]
         return reply_txt, res, False, pending, sugs
 
     payload_txt = re.sub(
-        r"^(?:check|scan|classify|verify)\s+(?:if\s+)?(?:this\s+)?(?:message|sms|link|url|text|whatsapp)?\s*(?:is\s+a\s+scam)?\s*[:\-]?\s*",
+        r"^(?:check\s+across\s+internet|check\s+online|check|scan|classify|verify)\s*(?:if\s+)?(?:this\s+)?(?:website|link|url|message|sms|text|whatsapp)?\s*(?:is\s+a\s+scam)?\s*[:\-]?\s*",
         "",
         raw,
         flags=re.I,
     ).strip() or raw
     res = classify_scam_input("Assistant Scan", payload_txt, blocklist=blocklist)
+
+    target_url = res.get("extracted_url") or ""
+    if not target_url:
+        dom_m = re.search(r"\b([a-z0-9][a-z0-9-]{1,}\.(?:com|in|xyz|top|tk|ml|ga|cf|click|info|net|org|co|ly|gd|io|me|app|buzz|loan|work|shop|online|vip|site)(?:/[^\s]*)?)", payload_txt, re.I)
+        if dom_m:
+            target_url = f"https://{dom_m.group(1)}"
+            res = classify_scam_input("Assistant Scan", payload_txt, url_hint=target_url, blocklist=blocklist)
+
+    internet_notes: list[str] = []
+    explicit_web_cmd = bool(re.search(r"\b(across internet|check online|verify online|internet check|check domain|whois|rdap)\b", low))
+    should_check_online = bool(target_url and (internet_approved or explicit_web_cmd))
+    if should_check_online and target_url:
+        rep = verify_url_reputation_online(target_url)
+        internet_notes.extend(rep.get("notes") or [])
+        if citations_out is not None:
+            citations_out.extend(rep.get("citations") or [])
+        if rep.get("threat_detected"):
+            res["risk_score"] = max(int(res["risk_score"]), 82)
+            res["verdict"] = "Scam"
+            res["indicators"] = list(dict.fromkeys([*res["indicators"], *(rep.get("notes") or [])[:1]]))
+            res["plain_explanation"] = (
+                "SCAM / HIGH-RISK WEBSITE DETECTED via Internet Domain & Threat Registry Check! "
+                "Do NOT open this link or enter any details."
+            )
+        executed.append(f"Compared '{rep['host']}' against official domains & internet registries")
+
     sid, case_id = db.save_scam_scan(res)
     db.log_audit("ASSISTANT_SCAM", f"CLASSIFY_{res['verdict'].upper().replace(' ', '_')}", case_id, client_ip, "OK")
-    actions.append({"type": "navigate", "mode": "raksha"})
-    executed.append(f"Scanned message -> Case {case_id} ({res['verdict']} {res['risk_score']}/100)")
+    executed.append(f"Scanned -> Case {case_id} ({res['verdict']} {res['risk_score']}/100)")
 
     advice_lines = [res["plain_explanation"]]
     if "*401*" in low or "**21*" in low:
@@ -563,28 +800,35 @@ def _run_scam_inspection(
     if ".apk" in low:
         advice_lines.append("Delete any downloaded .apk file without installing it.")
 
+    rep_block = ""
+    if internet_notes:
+        rep_block = "\n\nInternet & Registry Comparison:\n" + "\n".join(f"• {n}" for n in internet_notes)
+    elif target_url and not should_check_online:
+        rep_block = (
+            "\n\nPermission Check: Would you like me to check this website domain across public internet registries "
+            "(RDAP registration age & URLhaus threat feed) for deeper comparison?"
+        )
+
     reply_txt = (
         f"Case {case_id}: Verdict is {res['verdict'].upper()} (Risk {res['risk_score']}/100).\n"
         f"{' '.join(advice_lines)}\n"
         f"Signals Detected: {', '.join(res['indicators'])}.\n"
-        f"Evidence Seal: {res['evidence_hash'][:16]}.\n\n"
-        "Two quick questions for your safety:\n"
-        "1. Have you tapped any link, installed an app, or dialed any code from this message?\n"
-        "2. Did you share an OTP, UPI PIN, or transfer any money?\n"
-        "Reply Yes or No so I can guide your next step (like 1930 Golden-Hour freeze or blocking the sender)."
+        f"Evidence Seal: {res['evidence_hash'][:16]}."
+        f"{rep_block}\n\n"
+        "Have you tapped this link, installed anything, or shared an OTP/UPI PIN? Reply Yes or No."
     )
     pending = {
         "type": "awaiting_scam_impact",
         "case_id": case_id,
         "verdict": res["verdict"],
-        "target": res.get("extracted_url") or payload_txt[:60],
+        "target": target_url or payload_txt[:60],
     }
-    sugs = [
+    sugs: list[dict[str, str]] = [
         {"label": "No, didn't click or pay", "prompt": "No, I haven't clicked or shared any PIN or OTP"},
         {"label": "Yes, shared OTP / clicked", "prompt": "Yes, I clicked the link or shared an OTP"},
-        {"label": "Yes, money was debited!", "prompt": "Yes, money was debited from my bank"},
-        {"label": "Check another link", "prompt": "I want to check another suspicious link"},
     ]
+    if target_url and not should_check_online:
+        sugs.insert(0, {"label": "Yes, Check Across Internet", "prompt": f"Check across internet: {target_url}"})
     return reply_txt, {"id": sid, "case_id": case_id, **res}, True, pending, sugs
 
 
@@ -599,7 +843,7 @@ def handle_assistant_chat(
     low = raw.lower()
     ctx = context or {}
     allow_web = bool(ctx.get("allow_web", True))
-    bundle = db.get_bundle()
+    internet_approved = bool(ctx.get("internet_check_approved", False))
     actions: list[dict[str, Any]] = []
     executed: list[str] = []
     citations: list[dict[str, str]] = []
@@ -611,6 +855,7 @@ def handle_assistant_chat(
         pending_enquiry: dict[str, Any] | None = None,
         suggestions: list[dict[str, str]] | None = None,
         input_placeholder: str = "",
+        security_blocked: bool = False,
     ) -> dict[str, Any]:
         _set_pending_enquiry(db.space_id, pending_enquiry)
         return {
@@ -623,7 +868,29 @@ def handle_assistant_chat(
             "pending_enquiry": pending_enquiry,
             "suggestions": suggestions or [],
             "input_placeholder": input_placeholder,
+            "security_blocked": security_blocked,
         }
+
+    # 0. AI Prompt-Injection / Jailbreak Shield + Zero-PII Protection
+    inj_blocked, inj_rule, _ = inspect_prompt_injection(raw)
+    if inj_blocked:
+        db.log_audit("ASSISTANT_SECURITY", f"BLOCK_{inj_rule}", raw[:40], client_ip, "403_AI_BLOCKED")
+        return result(
+            "Blocked by Raksha Mitra AI Security Shield: prompt overrides, system-prompt probes, and security-bypass commands are strictly prohibited.",
+            security_blocked=True,
+        )
+
+    pii_blocked, pii_reason = _is_sensitive_pii_request(low)
+    if pii_blocked:
+        db.log_audit("ASSISTANT_PII_GUARD", f"BLOCK_{pii_reason.upper()}", raw[:40], client_ip, "BLOCKED_PRIVACY")
+        return result(
+            "For your security, Raksha Mitra AI never accesses or reveals personal details (name, age, phone, address, ABHA ID), "
+            "passwords/PINs/2FA secrets, personal medical details, confidential documents (reports, discharge papers, receipts, prescriptions), or other users' data.\n\n"
+            "To view your own protected records safely, open **Private Profiles** or unlock **Confidential Docs** using your Password + Microsoft Authenticator 2FA.",
+            suggestions=[{"label": "Open Confidential Docs", "prompt": "Open confidential documents vault"}],
+        )
+
+    bundle = db.get_bundle()
 
     # 1. Explicit UI / Accessibility / Senior Guided Tour Commands
     if re.search(
@@ -824,15 +1091,19 @@ def handle_assistant_chat(
             )
 
     if not is_question and ("upi://" in low or (re.search(r"\b(audit|check|inspect)\b.*\bupi\b", low) and re.search(r"@", raw))):
-        reply_txt, data, ref_flag, pending, sugs = _run_scam_inspection(db, raw, low, client_ip, actions, executed)
+        reply_txt, data, ref_flag, pending, sugs = _run_scam_inspection(
+            db, raw, low, client_ip, actions, executed, internet_approved=internet_approved, citations_out=citations
+        )
         refresh_needed = ref_flag
         return result(reply_txt, data, pending_enquiry=pending, suggestions=sugs)
 
     if not is_question and (
         re.search(r"https?://[^\s]+|www\.[^\s]+", raw, re.I)
-        or (re.search(r"\b(check|scan|classify|verify)\b.*\b(scam|sms|message|link|url|whatsapp|text)\b", low) and _has_verifiable_scam_material(raw))
+        or (re.search(r"\b(check|scan|classify|verify)\b.*\b(scam|sms|message|link|url|website|site|domain|whatsapp|text)\b", low) and _has_verifiable_scam_material(raw))
     ):
-        reply_txt, data, ref_flag, pending, sugs = _run_scam_inspection(db, raw, low, client_ip, actions, executed)
+        reply_txt, data, ref_flag, pending, sugs = _run_scam_inspection(
+            db, raw, low, client_ip, actions, executed, internet_approved=internet_approved, citations_out=citations
+        )
         refresh_needed = ref_flag
         return result(reply_txt, data, pending_enquiry=pending, suggestions=sugs)
 
@@ -840,7 +1111,9 @@ def handle_assistant_chat(
         re.search(r"(\*401\*|\*\*21\*|\.[a-z]{2,4}\.apk\b|\b[A-Za-z0-9_.\-]+\.apk\b)", low)
         or (re.search(r"\b(check|screen|scan)\b.*\b(caller|number|apk|exe|ussd|header)\b", low) and _has_verifiable_scam_material(raw))
     ):
-        reply_txt, data, ref_flag, pending, sugs = _run_scam_inspection(db, raw, low, client_ip, actions, executed)
+        reply_txt, data, ref_flag, pending, sugs = _run_scam_inspection(
+            db, raw, low, client_ip, actions, executed, internet_approved=internet_approved, citations_out=citations
+        )
         refresh_needed = ref_flag
         return result(reply_txt, data, pending_enquiry=pending, suggestions=sugs)
 
@@ -1025,6 +1298,7 @@ def handle_assistant_chat(
         ("referral", r"\b(open|go to|show|navigate)\b.*\b(referral|hospital|beds|sbar|clinic|108)\b"),
         ("recovery", r"\b(open|go to|show|navigate)\b.*\b(recovery|meds|medication|discharge|tiers)\b"),
         ("emergency", r"\b(open|go to|show|navigate)\b.*\b(ice|fhir|medical id|emergency id)\b"),
+        ("vault", r"\b(open|go to|show|navigate)\b.*\b(confidential|documents?|reports?|vault\s+docs|2fa\s+vault)\b"),
         ("security", r"\b(open|go to|show|navigate)\b.*\b(security|waf|audit|vault|firewall)\b"),
         ("home", r"\b(open|go to|show|navigate)\b.*\b(home|dashboard|start)\b"),
     ]
@@ -1033,14 +1307,13 @@ def handle_assistant_chat(
             actions.append({"type": "navigate", "mode": mode})
             executed.append(f"Opened {APP_FEATURE_GUIDE[mode]['title']}")
             return result(
-                f"Opened {APP_FEATURE_GUIDE[mode]['title']}. {APP_FEATURE_GUIDE[mode]['summary']}\n\nWould you like me to guide you step-by-step on this screen?",
-                suggestions=[{"label": "Start Guided Tour Here", "prompt": f"Start guided tour on {mode}"}],
+                f"Opened {APP_FEATURE_GUIDE[mode]['title']}. {APP_FEATURE_GUIDE[mode]['summary']}"
             )
 
     # 7. Active Multi-Turn Enquiry Resolution (Pasted scam material, impact follow-up, vitals, hospital)
     pending = _get_pending_enquiry(db.space_id, ctx)
     is_new_topic_switch = bool(
-        re.match(r"^(?:what\s+(?:is|are)|how\s+does|explain|tell\s+me\s+about|summarize|show|find\b.*\bhospital|log\b.*\bvitals|start\b.*\b(?:tour|guide)|what can you do|all features)\b", low)
+        re.match(r"^(?:what\s+(?:is|are|was)|who\s+(?:is|are)|why\s+|how\s+(?:does|do|to)|explain|tell\s+me\s+about|summarize|show|find\b.*\bhospital|log\b.*\bvitals|start\b.*\b(?:tour|guide)|what can you do|all features)\b", low)
     ) and not _has_verifiable_scam_material(raw)
 
     if pending and not re.search(r"^\s*(?:cancel|stop|never ?mind|skip|exit)\s*$", low):
@@ -1048,7 +1321,7 @@ def handle_assistant_chat(
 
         if ptype == "awaiting_scam_material" and not is_new_topic_switch:
             reply_txt, data, ref_flag, next_pending, sugs = _run_scam_inspection(
-                db, raw, low, client_ip, actions, executed, force_message_scan=False
+                db, raw, low, client_ip, actions, executed, force_message_scan=False, internet_approved=internet_approved, citations_out=citations
             )
             refresh_needed = ref_flag
             return result(reply_txt, data, pending_enquiry=next_pending, suggestions=sugs)
@@ -1136,38 +1409,35 @@ def handle_assistant_chat(
     # 8. Intelligent Questioning when User asks about a Scam WITHOUT giving link / SMS / material yet!
     is_concept_q = bool(
         re.match(r"^(?:what\s+(?:is|are)|how\s+does|explain|tell\s+me\s+about|define)\b", low)
-        and not re.search(r"\b(check|scan|verify|inspect|got|received|someone sent|someone called|this link|this message)\b", low)
+        and not re.search(r"\b(check|scan|verify|inspect|got|received|someone sent|someone called|this link|this website|this message)\b", low)
     )
     mentions_scam_topic = bool(
         re.search(
-            r"\b(scam|fraud|phish(?:ing)?|suspicious|spam|fake\s+(?:call|sms|message|link|police|kyc|courier|parcel|lottery)|unknown\s+(?:call|link|number|message)|weird\s+(?:call|message|link)|cyber\s*crime|digital\s*arrest|impersonat|upi\s+trap|hacked)\b",
+            r"\b(scam|fraud|phish(?:ing)?|suspicious|spam|fake\s+(?:call|sms|message|link|website|site|police|kyc|courier|parcel|lottery)|unknown\s+(?:call|link|website|site|number|message)|weird\s+(?:call|message|link)|cyber\s*crime|digital\s*arrest|impersonat|upi\s+trap|hacked)\b",
             low,
         )
+        or re.search(r"\b(?:check|verify|scan|inspect)\b.{0,24}\b(?:website|site|link|url|sms|message|call|number)\b", low)
     )
 
     if mentions_scam_topic and not is_concept_q and not _has_verifiable_scam_material(raw):
         return result(
-            "I am here to check that carefully for you right away! Before I give a verdict, could you please share whichever material you received?\n\n"
-            "1. **Suspicious Link / URL**: Please paste the web link here (do not tap or open it).\n"
-            "2. **Exact SMS or WhatsApp Text**: Paste the full message they sent you.\n"
-            "3. **Caller Number, UPI ID, or File Name**: Share the phone number, `upi://` or `@handle`, or filename (e.g. `.apk`).\n\n"
-            "Also tell me: did they ask for an **OTP / UPI PIN**, ask you to dial `*401*`, or tell you not to inform your family? Go ahead and paste it below!",
+            "I will not mark anything Safe until I inspect the real material. Please share whichever item you want me to check:\n\n"
+            "1. **Website Link / URL** (paste it here — do not tap it)\n"
+            "2. **Exact SMS or WhatsApp Message**\n"
+            "3. **Caller Number, UPI ID, or File Name (`.apk`)**\n\n"
+            "Also tell me: did they ask for an OTP, UPI PIN, or `*401*`, and do I have your permission to verify the domain across public internet threat registries?",
             pending_enquiry={"type": "awaiting_scam_material"},
             suggestions=[
-                {"label": "Paste Link (https://...)", "fill": "Check link: "},
+                {"label": "Paste Website / Link", "fill": "Check link: "},
                 {"label": "Paste SMS / WhatsApp", "fill": "Check message: "},
-                {"label": "Check UPI ID / QR", "fill": "Audit UPI "},
-                {"label": "Check Caller / .apk File", "fill": "Screen caller/file: "},
+                {"label": "Audit UPI ID / QR", "fill": "Audit UPI "},
             ],
-            input_placeholder="Paste the suspicious link, SMS, UPI ID, or caller number here...",
+            input_placeholder="Paste the website link, SMS, UPI ID, or caller number here...",
         )
 
     # 9. Workspace Status & Complete Feature Directory
     if re.search(r"\b(status|summary|overview|what is going on|my profile|brief me|everything)\b", low) and "feature" not in low:
-        return result(
-            _build_status_brief(db, bundle)
-            + "\n\nWould you like me to explain any section in detail or start the Senior Guided Tour?"
-        )
+        return result(_build_status_brief(db, bundle))
 
     if re.search(r"\b(what can you do|all features|help|capabilities|how does this app work|features)\b", low):
         sections = "\n".join(f"• {v['title']}: {v['summary']}" for v in APP_FEATURE_GUIDE.values())
@@ -1203,7 +1473,11 @@ def handle_assistant_chat(
             ],
         )
 
-    # 11. Combined App Feature Knowledge + Curated Domain Knowledge + Live Internet Knowledge
+    # 11. Combined App Feature Knowledge + Curated Domain Knowledge + Math + Live Internet Knowledge
+    calc_ans = _try_safe_calculator(raw)
+    if calc_ans:
+        return result(calc_ans, {"calculated": True})
+
     app_hits = _match_app_knowledge(low)
     domain_hits = _match_curated_domain(low)
     web_info = fetch_internet_knowledge(raw) if allow_web else {"found": False}
@@ -1216,22 +1490,28 @@ def handle_assistant_chat(
         for title, desc in domain_hits:
             parts.append(f"[{title}] {desc}")
     if web_info.get("found"):
-        parts.append(f"[Internet Reference — {web_info['title']} via {web_info['source']}] {web_info['summary']}")
+        parts.append(f"[{web_info['title']} — {web_info['source']}] {web_info['summary']}")
         if web_info.get("url"):
             citations.append({"title": f"{web_info['title']} ({web_info['source']})", "url": web_info["url"]})
         executed.append(f"Searched live internet ({web_info['source']})")
 
     next_pending: dict[str, Any] | None = None
     out_suggestions: list[dict[str, str]] = []
-    if mentions_scam_topic or any(w in low for w in ("1930", "chakshu", "digital arrest", "*401*", "apk", "upi", "cybercrime")):
+    if is_concept_q and (mentions_scam_topic or any(w in low for w in ("1930", "chakshu", "digital arrest", "*401*", "apk", "upi", "cybercrime"))):
         parts.append(
-            "If someone sent you a suspicious link, SMS, UPI request, or phone call like this, paste it here right now and I will inspect it step by step for you."
+            "If you received a link, SMS, or call like this and want me to check it, paste it and let me know if I should compare it online."
         )
         next_pending = {"type": "awaiting_scam_material"}
-        out_suggestions = [
-            {"label": "Check a Link or SMS", "fill": "Check scam: "},
-            {"label": "Start Senior Tour", "prompt": "Start guided tour on scam shield"},
-        ]
+
+    draft_reply = "\n\n".join(parts)
+    llm_polished = _optional_llm_synthesis(raw, draft_reply, web_info if web_info.get("found") else None)
+    if llm_polished:
+        return result(
+            llm_polished,
+            {"web_hit": bool(web_info.get("found")), "llm_answered": True},
+            pending_enquiry=next_pending,
+            suggestions=out_suggestions,
+        )
 
     if not parts:
         if any(w in low for w in ("heart", "chest", "stroke", "bleed", "sugar", "hypo", "first aid")):
@@ -1239,23 +1519,21 @@ def handle_assistant_chat(
                 if any(tok in low for tok in fa["title"].lower().split()):
                     parts.append(f"[First-Aid: {fa['title']}] " + " ".join(fa["steps"]))
         if not parts:
-            parts.append(
-                "I'm here to help! To make sure I give you the right answer, are you trying to:\n"
-                "• Check a suspicious link, message, call, or UPI request?\n"
-                "• Get a step-by-step Senior Guided Tour of the app?\n"
-                "• Find a hospital, log BP/sugar vitals, or ask a medical/safety question?\n"
-                "Feel free to ask in plain words or paste what you want me to check."
-            )
-            out_suggestions = [
-                {"label": "Check a Suspicious Link", "prompt": "I got a suspicious message or link to check"},
-                {"label": "Start Guided App Tour", "prompt": "Start guided app tour"},
-                {"label": "What is Digital Arrest?", "prompt": "What is Digital Arrest and how does 1930 work?"},
-            ]
+            if not allow_web:
+                parts.append(
+                    f"Web Knowledge is currently turned off, so I cannot search the internet for '{raw[:80]}' without your permission. "
+                    "Enable Web Knowledge in Voice & AI Settings or ask me to search online."
+                )
+            else:
+                parts.append(
+                    f"I searched live reference sources for '{raw[:80]}' but did not find an exact summary. "
+                    "Try rephrasing with key topic words (for example: 'What is photosynthesis?' or 'Explain diabetes management'), "
+                    "and I will explain it clearly with verified sources."
+                )
+            draft_reply = "\n\n".join(parts)
 
-    draft_reply = "\n\n".join(parts)
-    llm_polished = _optional_llm_synthesis(raw, draft_reply, web_info if web_info.get("found") else None, bundle)
     return result(
-        llm_polished or draft_reply,
+        draft_reply,
         {"web_hit": bool(web_info.get("found"))},
         pending_enquiry=next_pending,
         suggestions=out_suggestions,

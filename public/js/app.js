@@ -20,6 +20,7 @@ import { renderRecoveryView } from "./recovery_view.js";
 import { renderReferralView } from "./referral_view.js";
 import { renderSecurityView } from "./security_view.js";
 import { startGuidedTour } from "./tour_guide.js";
+import { renderVaultView } from "./vault_view.js";
 import {
   buildWorkspaceSpeechBrief,
   isSpeaking,
@@ -38,7 +39,7 @@ const syncBanner = document.getElementById("sync-banner");
 const toastBox = document.getElementById("toast-container");
 
 let currentMode = new URLSearchParams(window.location.search).get("mode") || "home";
-if (!["home", "monitor", "raksha", "referral", "recovery", "emergency", "security"].includes(currentMode)) {
+if (!["home", "monitor", "raksha", "referral", "recovery", "emergency", "vault", "security"].includes(currentMode)) {
   currentMode = "home";
 }
 
@@ -46,6 +47,7 @@ let currentLang = localStorage.getItem("rc_lang") || "en";
 let currentBundle = null;
 let authUser = null;
 let latestRecoveryCode = "";
+let pendingPreAuthToken = "";
 let sosTimer = null;
 let autoBeaconTimer = null;
 let pollCounter = 0;
@@ -299,6 +301,10 @@ async function renderCurrentView() {
     openProfileModal,
     openWorkspaceModal,
     openAuthModal,
+    onAuthUpdated: (u) => {
+      authUser = u;
+      updateSpaceBadge();
+    },
     startGuidedTour: (opts = {}) => startGuidedTour({ getCtx: getTourCtx, ...opts }),
     toggleAutoBeacon,
     isAutoBeaconEnabled,
@@ -309,6 +315,7 @@ async function renderCurrentView() {
   else if (currentMode === "raksha") renderRakshaView(root, currentBundle, ctx);
   else if (currentMode === "referral") await renderReferralView(root, currentBundle, ctx);
   else if (currentMode === "recovery") renderRecoveryView(root, currentBundle, ctx);
+  else if (currentMode === "vault") await renderVaultView(root, currentBundle, ctx);
   else if (currentMode === "security") await renderSecurityView(root, currentBundle, ctx);
   else await renderEmergencyView(root, currentBundle, ctx);
 }
@@ -487,7 +494,18 @@ function openAuthModal() {
   if (authUser) {
     guestPanel.classList.add("hidden");
     signedPanel.classList.remove("hidden");
-    summaryEl.innerHTML = `User: <strong>${esc(authUser.username)}</strong> (${esc(authUser.display_name)}) • Isolated Vault ID: <code>${esc(authUser.space_id)}</code>`;
+    const has2fa = Boolean(authUser.totp_enabled);
+    summaryEl.innerHTML = `User: <strong>${esc(authUser.username)}</strong> (${esc(authUser.display_name)}) • Isolated Vault ID: <code>${esc(authUser.space_id)}</code> • 2FA: <strong>${has2fa ? "Microsoft Authenticator ACTIVE" : "Not Enabled"}</strong>`;
+    const statusLine = document.getElementById("auth-2fa-status-line");
+    const setupBox = document.getElementById("auth-2fa-setup-controls");
+    const disBox = document.getElementById("auth-2fa-disable-controls");
+    if (statusLine) {
+      statusLine.textContent = has2fa
+        ? "Status: Microsoft Authenticator 2FA is ACTIVE (Confidential Docs Vault Ready)"
+        : "Status: Not enabled — enable 2FA below to protect login & unlock Confidential Docs";
+    }
+    if (setupBox) setupBox.classList.toggle("hidden", has2fa);
+    if (disBox) disBox.classList.toggle("hidden", !has2fa);
     if (latestRecoveryCode) {
       recBox.classList.remove("hidden");
       recText.textContent = latestRecoveryCode;
@@ -497,6 +515,7 @@ function openAuthModal() {
   } else {
     guestPanel.classList.remove("hidden");
     signedPanel.classList.add("hidden");
+    document.getElementById("auth-2fa-login-step")?.classList.toggle("hidden", !pendingPreAuthToken);
   }
   document.getElementById("auth-modal").classList.remove("hidden");
 }
@@ -568,12 +587,110 @@ function setupControls() {
           password: document.getElementById("auth-login-pass").value,
         }),
       });
+      if (res.requires_2fa && res.pre_auth_token) {
+        pendingPreAuthToken = res.pre_auth_token;
+        document.getElementById("auth-2fa-login-step")?.classList.remove("hidden");
+        document.getElementById("auth-login-totp")?.focus();
+        toast(res.message || "Enter your 6-digit Microsoft Authenticator code.");
+        return;
+      }
+      pendingPreAuthToken = "";
       authUser = res.user;
       latestRecoveryCode = "";
       setCurrentSpaceId(res.user.space_id);
       document.getElementById("auth-login-pass").value = "";
       document.getElementById("auth-modal").classList.add("hidden");
       toast(`Welcome back, ${res.user.display_name}!`);
+      await refresh();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  document.getElementById("btn-auth-login-2fa")?.addEventListener("click", async () => {
+    const totp_code = document.getElementById("auth-login-totp")?.value.trim() || "";
+    if (!pendingPreAuthToken || !totp_code) {
+      toast("Enter the 6-digit code from Microsoft Authenticator.");
+      return;
+    }
+    try {
+      const res = await apiRequest("/api/auth/login-2fa", {
+        method: "POST",
+        body: JSON.stringify({ pre_auth_token: pendingPreAuthToken, totp_code }),
+      });
+      pendingPreAuthToken = "";
+      authUser = res.user;
+      latestRecoveryCode = "";
+      setCurrentSpaceId(res.user.space_id);
+      document.getElementById("auth-login-pass").value = "";
+      document.getElementById("auth-login-totp").value = "";
+      document.getElementById("auth-2fa-login-step")?.classList.add("hidden");
+      document.getElementById("auth-modal").classList.add("hidden");
+      toast(`Welcome back, ${res.user.display_name}!`);
+      await refresh();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  document.getElementById("btn-auth-2fa-setup")?.addEventListener("click", async () => {
+    const pw = document.getElementById("auth-2fa-pw")?.value || "";
+    if (!pw) {
+      toast("Enter your current password to setup 2FA.");
+      return;
+    }
+    try {
+      const res = await apiRequest("/api/auth/2fa/setup", {
+        method: "POST",
+        body: JSON.stringify({ password: pw }),
+      });
+      document.getElementById("auth-2fa-qr-panel")?.classList.remove("hidden");
+      const qrBox = document.getElementById("auth-2fa-qr-box");
+      if (qrBox) qrBox.innerHTML = res.qr_svg || "";
+      const secTxt = document.getElementById("auth-2fa-secret-txt");
+      if (secTxt) secTxt.textContent = res.secret_manual || "";
+      toast("Scan the QR code in Microsoft Authenticator and enter the 6-digit code.");
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  document.getElementById("btn-auth-2fa-confirm")?.addEventListener("click", async () => {
+    const code = document.getElementById("auth-2fa-confirm-code")?.value.trim() || "";
+    if (!code) {
+      toast("Enter the 6-digit Microsoft Authenticator code.");
+      return;
+    }
+    try {
+      const res = await apiRequest("/api/auth/2fa/confirm", {
+        method: "POST",
+        body: JSON.stringify({ totp_code: code }),
+      });
+      authUser = res.user;
+      document.getElementById("auth-2fa-pw").value = "";
+      document.getElementById("auth-2fa-confirm-code").value = "";
+      document.getElementById("auth-2fa-qr-panel")?.classList.add("hidden");
+      toast(res.message || "2FA enabled!");
+      openAuthModal();
+      await refresh();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  document.getElementById("btn-auth-2fa-disable")?.addEventListener("click", async () => {
+    const password = document.getElementById("auth-2fa-dis-pw")?.value || "";
+    const totp_code = document.getElementById("auth-2fa-dis-code")?.value.trim() || "";
+    try {
+      const res = await apiRequest("/api/auth/2fa/disable", {
+        method: "POST",
+        body: JSON.stringify({ password, totp_code }),
+      });
+      authUser = res.user;
+      document.getElementById("auth-2fa-dis-pw").value = "";
+      document.getElementById("auth-2fa-dis-code").value = "";
+      toast(res.message || "2FA disabled.");
+      openAuthModal();
       await refresh();
     } catch (err) {
       toast(err.message);

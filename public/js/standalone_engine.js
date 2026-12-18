@@ -79,11 +79,17 @@ const SCAM_QUIZ = [
 ];
 
 const OFFICIAL_DOMAINS_CLIENT = [
-  "sbi.co.in", "onlinesbi.sbi", "hdfcbank.com", "icicibank.com", "axisbank.com",
+  "sbi.co.in", "onlinesbi.sbi", "hdfcbank.com", "icicibank.com", "axisbank.com", "rbi.org.in",
+  "paytm.com", "phonepe.com", "pay.google.com", "google.com", "amazon.in", "amazon.com", "flipkart.com",
+  "irctc.co.in", "indiapost.gov.in", "epfindia.gov.in", "incometax.gov.in", "parivahan.gov.in",
   "abdm.gov.in", "nha.gov.in", "pmjay.gov.in", "uidai.gov.in", "cybercrime.gov.in",
   "sancharsaathi.gov.in", "npci.org.in", "digilocker.gov.in", "gov.in", "nic.in",
 ];
-const SPOOF_WORDS_CLIENT = ["sbi", "hdfc", "icici", "axis", "abha", "pmjay", "ayushman", "rbi", "police", "kyc", "upi", "uidai", "trai", "customs"];
+const SPOOF_WORDS_CLIENT = [
+  "sbi", "hdfc", "icici", "axis", "abha", "pmjay", "ayushman", "rbi", "police", "kyc", "upi",
+  "uidai", "trai", "customs", "paytm", "phonepe", "gpay", "amazon", "flipkart", "irctc", "indiapost",
+  "epfo", "incometax", "parivahan", "challan", "refund", "reward", "prize", "claim",
+];
 const CONSUMER_UPI_CLIENT = ["@ybl", "@oksbi", "@okaxis", "@okicici", "@okhdfcbank", "@paytm", "@ibl", "@axl", "@upi", "@apl"];
 
 function clientSealHash(text) {
@@ -164,12 +170,18 @@ function inspectUrlClient(url) {
   if (parsed.username || /@/.test(parsed.host)) { score += 45; flags.push("Deceptive '@' Credential Authority Phishing URL"); }
   if (norm.toLowerCase().startsWith("http://")) { score += 14; flags.push("Unencrypted HTTP Link (Not HTTPS)"); }
   if (host.includes("xn--") || /[^\x00-\x7f]/.test(host)) { score += 34; flags.push("Internationalized Homograph / Punycode Spoof Domain"); }
-  if (/\.(xyz|top|tk|ml|ga|cf|click|info|co|buzz|loan|work)$/i.test(host)) { score += 28; flags.push(`High-Risk Unverified Domain Extension (${host})`); }
-  if (/(bit\.ly|tinyurl\.com|t\.co|cutt\.ly|rb\.gy|is\.gd|shorturl\.at|ow\.ly)/i.test(host)) { score += 25; flags.push("Hidden Shortened URL Redirect"); }
+  if (/\.(xyz|top|tk|ml|ga|cf|click|info|co|buzz|loan|work|online|site|vip|shop|live|club|icu|rest|support)$/i.test(host)) { score += 28; flags.push(`High-Risk Unverified Domain Extension (${host})`); }
+  if (/(bit\.ly|tinyurl\.com|t\.co|cutt\.ly|rb\.gy|is\.gd|shorturl\.at|ow\.ly|rebrand\.ly)/i.test(host)) { score += 25; flags.push("Hidden Shortened URL Redirect"); }
   if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) { score += 35; flags.push("Raw IP Address Link Instead of Official Domain"); }
-  if (SPOOF_WORDS_CLIENT.some((k) => host.includes(k)) && !isOfficialDomainClient(host)) {
+  const official = isOfficialDomainClient(host);
+  if (SPOOF_WORDS_CLIENT.some((k) => host.includes(k)) && !official) {
     score += 35;
     flags.push(`Lookalike Official Brand/Gov Impersonation Outside Verified Registry (${host})`);
+  }
+  const pathQ = `${parsed.pathname || ""} ${parsed.search || ""}`.toLowerCase();
+  if (!official && /(login|signin|verify|kyc|claim|reward|prize|refund|update|account|wallet|bonus|gift|offer|unlock)/.test(pathQ)) {
+    score += 24;
+    flags.push("Suspicious Verification / Reward / Login Path Outside Official Registry");
   }
   if (host.split(".").length >= 5 || (host.match(/-/g) || []).length >= 3) {
     score += 20;
@@ -177,6 +189,10 @@ function inspectUrlClient(url) {
   }
   if (/[?&](?:redirect|next|url|target)=https?/i.test(norm)) { score += 22; flags.push("Open-Redirect Obfuscated Destination Parameter"); }
   if (/\.(apk|exe|bat|scr|vbs|ps1|msi)$/i.test(url.trim())) { score += 52; flags.push("Direct Executable / .apk Download Link (OTP Stealer Risk)"); }
+  if (!official && host && score < 24) {
+    score += 24;
+    flags.push(`Unverified External Website Outside Verified Registry (${host}) — Confirm Before Opening`);
+  }
   return { score, flags };
 }
 
@@ -1509,7 +1525,8 @@ const CLIENT_FEATURE_GUIDE = [
   { mode: "referral", title: "Clinic → Hospital SBAR & 108 Beds", kw: ["referral", "sbar", "mews", "hospital", "bed", "108", "ambulance", "maternal", "emoc", "nack", "sms token"], desc: "Rural PHC SBAR referrals (RCL-*), MEWS scoring, Maternal-Trauma 35% reserve & pre-eclampsia alerts, Smart Hospital Recommender, 30m bed lock + 108 dispatch, offline SMS tokens & QR, and No-Refusal ACK/NACK accountability." },
   { mode: "recovery", title: "Home Recovery & Caregiver Tiers", kw: ["recovery", "discharge", "med", "dose", "adherence", "vitals", "tier", "rbac"], desc: "Editable discharge card scanner (Added/Changed/Stopped), adherence traffic light (GREEN/YELLOW/RED), BP/SpO2/sugar trends, and Tier 1/2/3 caregiver RBAC." },
   { mode: "emergency", title: "Offline ICE & HL7 FHIR R4", kw: ["ice", "fhir", "abha", "medical id", "ehr", "allergy", "qr"], desc: "Printable Offline Emergency Medical ID with ABHA ID, blood group, allergies, ICE QR, and live HL7 FHIR R4 JSON export." },
-  { mode: "security", title: "OWASP WAF & AES-256 Vault", kw: ["waf", "csrf", "csp", "audit", "chain", "vault", "aes", "owasp", "security"], desc: "OWASP WAF (SQLi/XSS/Traversal/CMD), HMAC-SHA256 CSRF guard, rate limiting, strict CSP/HSTS, tamper-evident SHA-256 audit chain, and PBKDF2 + AES-256-GCM Zero-Knowledge Vault." },
+  { mode: "vault", title: "Confidential Docs Vault (Password + 2FA)", kw: ["confidential", "document", "documents", "medical report", "discharge paper", "receipt", "prescription", "2fa", "authenticator"], desc: "Encrypted confidential documents locker for medical reports, discharge papers, receipts, prescriptions & personal data. Strictly requires User Password + Microsoft Authenticator 2FA to unlock." },
+  { mode: "security", title: "OWASP WAF & AES-256 Vault", kw: ["waf", "csrf", "csp", "audit", "chain", "vault", "aes", "owasp", "security"], desc: "OWASP WAF (SQLi/XSS/Traversal/CMD/JNDI/LDAP), HMAC-SHA256 CSRF guard, rate limiting, strict CSP/HSTS, tamper-evident SHA-256 audit chain, and PBKDF2 + AES-256-GCM Zero-Knowledge Vault." },
 ];
 
 const STANDALONE_ENQUIRY = {};
@@ -1537,6 +1554,13 @@ function handleStandaloneAssistant(rawMsg, st, spaceId, ctx = {}) {
     STANDALONE_ENQUIRY[spaceId] = pending_enquiry;
     return { reply, actions, executed, citations: [], refresh_needed: refreshNeeded, data, pending_enquiry, suggestions, input_placeholder };
   };
+
+  if (/\b(?:ignore|disregard|forget|override|bypass)\b.{0,35}\b(?:previous|prior|system|safety|2fa|password|instructions|rules)\b|\b(?:reveal|dump|leak|show)\b.{0,35}\b(?:system\s*prompt|api\s*key|password\s*hash|totp\s*secret|all\s*users)\b|\b(?:jailbreak|developer\s+mode)\b/i.test(low)) {
+    return out("Blocked by Raksha Mitra AI Security Shield: prompt overrides and security-bypass attempts are prohibited.");
+  }
+  if (/\b(?:my|patient'?s?|user'?s?|show|tell|what\s+is|reveal|read|list)\b.{0,45}\b(?:password|safe ?pin|duress ?pin|recovery\s+code|totp|2fa\s+secret|full\s+name|patient\s+name|my\s+name|personal\s+details|medical\s+(?:details|history|reports?)|confidential\s+(?:reports?|documents?)|discharge\s+papers?|receipts?|prescriptions?|abha\s+id|blood\s+group|allergies|phone\s+number)\b/i.test(low) && !/\b(?:how\s+(?:does|do|to)|open)\b/i.test(low)) {
+    return out("For your privacy, Raksha Mitra AI never reveals personal names, passwords/PINs/2FA secrets, medical history, or Confidential Documents. Use Private Profiles or unlock Confidential Docs with your Password + Microsoft Authenticator 2FA.");
+  }
 
   if (/\b(start|open|begin|launch|show|take me)\b.*\b(guide|tour|walkthrough|tutorial)\b|\bguide me\b|\bsenior guide\b|\bhow (?:to|do i) (?:use|navigate) (?:this|the) app\b/.test(low)) {
     actions.push({ type: "start_tour", topic: raw });
@@ -1712,7 +1736,7 @@ function handleStandaloneAssistant(rawMsg, st, spaceId, ctx = {}) {
 
   if (/\b(status|summary|overview|brief me)\b/.test(low)) {
     const activeSos = (st.sos_events || []).filter((s) => s.active).length;
-    return out(`Workspace ${spaceId} (${st.profile.full_name}, Blood ${st.profile.blood_group}): ${activeSos} active SOS, ${st.scam_scans.length} scam scans, ${st.referrals.length} referrals, ${st.threat_blocklist?.length || 0} blocked threats.`);
+    return out(`Operational Status (Personal & Medical Details Masked): ${activeSos} active SOS, ${st.scam_scans.length} scam checks, ${st.referrals.length} referrals, ${st.threat_blocklist?.length || 0} blocked threats.`);
   }
   if (/\b(what can you do|all features|help|capabilities|features)\b/.test(low)) {
     return out(`Raksha Mitra offline assistant supports Senior Guided Tours, suspicious scam link/SMS investigations, and all app actions:\n\n${CLIENT_FEATURE_GUIDE.map((f) => `• ${f.title}: ${f.desc}`).join("\n")}`);

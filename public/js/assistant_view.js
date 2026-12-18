@@ -312,6 +312,7 @@ export function initAssistantWidget(getCtx) {
     renderMessages();
 
     const ctx = getCtx();
+    const internetApproved = /\b(check across internet|across internet|check online|verify online)\b/i.test(msg);
     try {
       const res = await apiRequest("/api/assistant/chat", {
         method: "POST",
@@ -319,6 +320,7 @@ export function initAssistantWidget(getCtx) {
           message: msg,
           context: {
             allow_web: Boolean(webToggleEl?.checked ?? true),
+            internet_check_approved: internetApproved,
             mode: ctx.mode,
             lang: ctx.lang,
             pending_enquiry: pendingEnquiry,

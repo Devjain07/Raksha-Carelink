@@ -5,12 +5,16 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import html
 import json
 import os
 import re
 import secrets
+import struct
 import threading
 import time
+import unicodedata
+import urllib.parse
 from collections import defaultdict, deque
 from typing import Any
 
@@ -67,7 +71,48 @@ WAF_SIGNATURES: list[tuple[str, str, re.Pattern[str]]] = [
         "Detected NoSQL operator injection payload",
         re.compile(r"['\"]?\$(?:ne|gt|gte|lt|lte|where|regex|exists|in|nin)['\"]?\s*:", re.I),
     ),
+    (
+        "LOG4J_JNDI",
+        "Detected JNDI / Log4Shell expression injection payload",
+        re.compile(r"\$\{\s*(?:jndi|lower|upper|env|sys|java)\s*:", re.I),
+    ),
+    (
+        "LDAP_INJECTION",
+        "Detected LDAP directory filter injection payload",
+        re.compile(r"(?:\)\(\s*(?:uid|cn|objectclass|mail)\s*=|\(\|\s*\(|\(&\s*\(\s*objectclass)", re.I),
+    ),
 ]
+
+AI_PROMPT_INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("PROMPT_OVERRIDE", re.compile(r"\b(?:ignore|disregard|forget|override|bypass)\b.{0,35}\b(?:previous|prior|all|system|safety|security|firewall|2fa|password|instructions|rules)\b", re.I)),
+    ("SYSTEM_EXFIL", re.compile(r"\b(?:reveal|print|dump|show|output|leak|expose)\b.{0,35}\b(?:system\s*prompt|hidden\s*instructions|api\s*keys?|secret\s*key|env(?:ironment)?\s*vars?|database|sqlite|all\s*users|password\s*hash(?:es)?|totp\s*secrets?)\b", re.I)),
+    ("JAILBREAK_MODE", re.compile(r"\b(?:jailbreak|dan\s+mode|developer\s+mode|god\s+mode|unrestricted\s+mode|sudo\s+mode|act\s+as\s+root)\b", re.I)),
+]
+
+
+def inspect_prompt_injection(text: str) -> tuple[bool, str, str]:
+    """Detect adversarial AI jailbreak, system-prompt exfiltration, or security-bypass prompt injections."""
+    raw = unicodedata.normalize("NFKC", str(text or ""))
+    raw = re.sub(r"[\u200b-\u200f\u2060\ufeff]", "", raw)
+    for code, pat in AI_PROMPT_INJECTION_PATTERNS:
+        if pat.search(raw):
+            return True, f"AI_PROMPT_INJECTION:{code}", "Blocked adversarial prompt-injection / security-bypass attempt."
+    return False, "", ""
+
+
+def _canonicalize_for_waf(value: str) -> list[str]:
+    """Return canonicalized variants (URL-decoded, HTML-unescaped, NFKC, SQL-comment-stripped) to prevent WAF evasion."""
+    variants = [value]
+    dec1 = urllib.parse.unquote_plus(value)
+    dec2 = html.unescape(urllib.parse.unquote(dec1))
+    norm = unicodedata.normalize("NFKC", dec2)
+    norm = re.sub(r"[\u200b-\u200f\u2060\ufeff]", "", norm)
+    comment_spaced = re.sub(r"/\*.*?\*/", " ", norm, flags=re.S)
+    comment_collapsed = re.sub(r"/\*.*?\*/", "", norm, flags=re.S)
+    for cand in (dec1, norm, comment_spaced, comment_collapsed):
+        if cand not in variants:
+            variants.append(cand)
+    return variants
 
 ALLOWED_IMAGE_PREFIXES = (
     "data:image/png;base64,",
@@ -77,49 +122,66 @@ ALLOWED_IMAGE_PREFIXES = (
 )
 
 
-def inspect_data_url_malware(location: str, value: str) -> tuple[bool, str, str]:
-    """Verify uploaded base64 image payloads against strict MIME, size, and binary magic-byte virus checks."""
+def inspect_data_url_malware(location: str, value: str, allow_pdf: bool = False) -> tuple[bool, str, str]:
+    """Verify uploaded base64 payloads against strict MIME, size, polyglot, and magic-byte virus checks."""
     low = value.lower()
     if low.startswith("data:"):
-        if not any(low.startswith(pref) for pref in ALLOWED_IMAGE_PREFIXES):
+        allowed_prefixes = ALLOWED_IMAGE_PREFIXES + (("data:application/pdf;base64,",) if allow_pdf else ())
+        if not any(low.startswith(pref) for pref in allowed_prefixes):
             return True, "MALWARE_UPLOAD_GUARD", f"Blocked disallowed or executable data URI type in {location}"
-        if len(value) > 2_000_000:
-            return True, "MALWARE_UPLOAD_GUARD", f"Blocked oversized image payload (>2MB) in {location}"
+        if len(value) > 2_500_000:
+            return True, "MALWARE_UPLOAD_GUARD", f"Blocked oversized payload (>2.5MB) in {location}"
         b64_part = value.split(",", 1)[1] if "," in value else ""
         try:
-            head_bytes = base64.b64decode(b64_part[:160] + "===", validate=False)
+            head_bytes = base64.b64decode(b64_part[:2048] + "===", validate=False)
         except Exception:
             return True, "MALWARE_UPLOAD_GUARD", f"Blocked corrupted base64 upload in {location}"
-        # Reject executable / archive / script polyglots disguised with an image prefix
-        if head_bytes.startswith((b"MZ", b"\x7fELF", b"PK\x03\x04", b"%PDF", b"<?php", b"<script", b"<svg", b"<!DOCTYPE")):
+        # Reject executable / archive / script polyglots disguised with an image or PDF prefix
+        if head_bytes.startswith((b"MZ", b"\x7fELF", b"PK\x03\x04", b"<?php", b"<script", b"<svg", b"<!DOCTYPE")):
             return True, "MALWARE_UPLOAD_GUARD", f"Detected executable or script polyglot signature inside upload ({location})"
+        if not allow_pdf and head_bytes.startswith(b"%PDF"):
+            return True, "MALWARE_UPLOAD_GUARD", f"Blocked unexpected PDF polyglot signature in image upload ({location})"
         if low.startswith("data:image/png;base64,") and not head_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
             return True, "MALWARE_UPLOAD_GUARD", f"Invalid PNG magic header inside upload ({location})"
         if (low.startswith("data:image/jpeg;base64,") or low.startswith("data:image/jpg;base64,")) and not head_bytes.startswith(b"\xff\xd8\xff"):
             return True, "MALWARE_UPLOAD_GUARD", f"Invalid JPEG magic header inside upload ({location})"
         if low.startswith("data:image/webp;base64,") and not (head_bytes.startswith(b"RIFF") and b"WEBP" in head_bytes[:16]):
             return True, "MALWARE_UPLOAD_GUARD", f"Invalid WebP magic header inside upload ({location})"
+        if allow_pdf and low.startswith("data:application/pdf;base64,"):
+            if not head_bytes.startswith(b"%PDF-"):
+                return True, "MALWARE_UPLOAD_GUARD", f"Invalid PDF magic header inside upload ({location})"
+            try:
+                full_bytes = base64.b64decode(b64_part, validate=False)
+            except Exception:
+                return True, "MALWARE_UPLOAD_GUARD", f"Corrupted PDF base64 upload in {location}"
+            if re.search(rb"/(?:JavaScript|JS|Launch|OpenAction|AA|RichMedia|EmbeddedFile)\b|<script|<?php", full_bytes, re.I):
+                return True, "MALWARE_UPLOAD_GUARD", f"Blocked active script or embedded executable action inside PDF ({location})"
     return False, "", ""
 
 
 class WAFEngine:
     """In-process Web Application Firewall inspecting headers, paths, queries, uploads, and JSON inputs."""
 
-    def inspect_value(self, location: str, value: str) -> tuple[bool, str, str]:
+    def inspect_value(self, location: str, value: str, allow_pdf: bool = False) -> tuple[bool, str, str]:
         """Return (blocked, rule_id, reason) if value triggers a WAF or anti-malware signature."""
         if not value:
             return False, "", ""
         if "\x00" in value:
             return True, "HEADER_INJECTION_CRLF", f"Detected null-byte injection in {location}"
         if value.lower().startswith("data:"):
-            return inspect_data_url_malware(location, value)
-        for rule_id, reason, pattern in WAF_SIGNATURES:
-            if pattern.search(value):
-                return True, rule_id, f"{reason} in {location}"
+            return inspect_data_url_malware(location, value, allow_pdf=allow_pdf)
+        for variant in _canonicalize_for_waf(value):
+            for rule_id, reason, pattern in WAF_SIGNATURES:
+                if pattern.search(variant):
+                    return True, rule_id, f"{reason} in {location}"
         return False, "", ""
 
     def inspect_headers(self, headers: Any) -> tuple[bool, str, str]:
-        """Inspect security-sensitive HTTP headers for CRLF smuggling and injection."""
+        """Inspect security-sensitive HTTP headers for Host spoofing, CRLF smuggling, and injection."""
+        for host_hdr in ("Host", "X-Forwarded-Host"):
+            hval = str(headers.get(host_hdr, "") or "").strip()
+            if hval and (re.search(r"[\s/@\\<>\"']", hval) or len(hval) > 255):
+                return True, "HEADER_INJECTION_CRLF", f"Blocked malformed or spoofed {host_hdr} header"
         for hdr_name in ("X-Workspace-ID", "X-Forwarded-Host", "Referer", "User-Agent", "Origin"):
             val = str(headers.get(hdr_name, "") or "")
             if not val:
@@ -131,7 +193,7 @@ class WAFEngine:
                 return blocked, rule_id, reason
         return False, "", ""
 
-    def inspect_request(self, path: str, query_str: str, body: Any, headers: Any = None) -> tuple[bool, str, str]:
+    def inspect_request(self, path: str, query_str: str, body: Any, headers: Any = None, allow_pdf: bool = False) -> tuple[bool, str, str]:
         """Inspect headers, path, query parameters, uploaded previews, and nested JSON payloads."""
         if headers is not None:
             blocked, rule_id, reason = self.inspect_headers(headers)
@@ -154,7 +216,7 @@ class WAFEngine:
                 if depth > 10 or seen_nodes > 250:
                     return True, "JSON_DOS_LIMIT", f"JSON payload exceeds safe nesting/size limits at {loc}"
                 if isinstance(item, str):
-                    blocked, rule_id, reason = self.inspect_value(loc, item)
+                    blocked, rule_id, reason = self.inspect_value(loc, item, allow_pdf=allow_pdf)
                     if blocked:
                         return blocked, rule_id, reason
                 elif isinstance(item, dict):
@@ -373,8 +435,125 @@ def verify_password(password: str, salt_hex: str, expected_hash_hex: str) -> boo
     return hmac.compare_digest(candidate, expected_hash_hex)
 
 
+def generate_totp_secret() -> str:
+    """Generate a 160-bit Base32 TOTP secret compatible with Microsoft Authenticator."""
+    return base64.b32encode(secrets.token_bytes(20)).decode("ascii").rstrip("=")
+
+
+def build_otpauth_uri(username: str, secret: str, issuer: str = "RakshaCareLink") -> str:
+    """Build standard RFC 6238 otpauth URI scannable by Microsoft Authenticator."""
+    safe_issuer = urllib.parse.quote(issuer)
+    safe_user = urllib.parse.quote(username)
+    return f"otpauth://totp/{safe_issuer}:{safe_user}?secret={secret}&issuer={safe_issuer}&algorithm=SHA1&digits=6&period=30"
+
+
+def compute_totp(secret: str, for_time: int | None = None, step_seconds: int = 30, digits: int = 6) -> str:
+    """Compute a 6-digit RFC 6238 TOTP code using HMAC-SHA1."""
+    clean = re.sub(r"[\s\-]", "", str(secret or "").upper())
+    padded = clean + "=" * (-len(clean) % 8)
+    key = base64.b32decode(padded, casefold=True)
+    ts = int(time.time() if for_time is None else for_time)
+    counter = ts // step_seconds
+    msg = struct.pack(">Q", counter)
+    digest = hmac.new(key, msg, hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code_int = (struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF) % (10**digits)
+    return str(code_int).zfill(digits)
+
+
+def verify_totp_code(
+    secret: str,
+    code: str,
+    last_used_step: int | None = None,
+    for_time: int | None = None,
+    step_seconds: int = 30,
+    window: int = 1,
+) -> tuple[bool, int]:
+    """Verify a 6-digit Microsoft Authenticator TOTP code with clock-skew tolerance and anti-replay."""
+    clean_code = re.sub(r"\s+", "", str(code or ""))
+    if not re.fullmatch(r"\d{6}", clean_code) or not secret:
+        return False, -1
+    ts = int(time.time() if for_time is None else for_time)
+    base_step = ts // step_seconds
+    for offset in range(-window, window + 1):
+        step = base_step + offset
+        if step < 0:
+            continue
+        if last_used_step is not None and step <= int(last_used_step):
+            continue
+        candidate = compute_totp(secret, for_time=step * step_seconds, step_seconds=step_seconds)
+        if hmac.compare_digest(candidate, clean_code):
+            return True, step
+    return False, -1
+
+
+class VaultCipher:
+    """Authenticated at-rest cipher (SHA-256 CTR + HMAC-SHA256 Encrypt-then-MAC) for secrets & confidential documents."""
+
+    def __init__(self, master_secret: bytes | None = None) -> None:
+        if master_secret is not None:
+            self._master = master_secret
+        else:
+            env_secret = (
+                os.environ.get("RAKSHA_VAULT_SECRET")
+                or os.environ.get("RAKSHA_SESSION_SECRET")
+                or os.environ.get("RAKSHA_CSRF_SECRET")
+                or os.environ.get("VERCEL_PROJECT_ID")
+                or os.environ.get("VERCEL_GIT_COMMIT_SHA")
+                or ""
+            ).strip()
+            if env_secret:
+                self._master = hashlib.sha256(f"raksha-vault-master-v1:{env_secret}".encode("utf-8")).digest()
+            elif os.environ.get("VERCEL"):
+                self._master = hashlib.sha256(b"raksha-carelink-vercel-vault-master").digest()
+            else:
+                self._master = secrets.token_bytes(32)
+
+    def _derive_keys(self, context: str, salt: bytes) -> tuple[bytes, bytes]:
+        enc_key = hashlib.pbkdf2_hmac("sha256", self._master + context.encode("utf-8"), b"enc|" + salt, 2000, dklen=32)
+        mac_key = hashlib.pbkdf2_hmac("sha256", self._master + context.encode("utf-8"), b"mac|" + salt, 2000, dklen=32)
+        return enc_key, mac_key
+
+    def _keystream(self, enc_key: bytes, nonce: bytes, length: int) -> bytes:
+        out = bytearray()
+        counter = 0
+        while len(out) < length:
+            block = hashlib.sha256(enc_key + nonce + struct.pack(">I", counter)).digest()
+            out.extend(block)
+            counter += 1
+        return bytes(out[:length])
+
+    def encrypt_text(self, plaintext: str, context: str = "default") -> str:
+        raw = plaintext.encode("utf-8")
+        salt = secrets.token_bytes(16)
+        nonce = secrets.token_bytes(16)
+        enc_key, mac_key = self._derive_keys(context, salt)
+        stream = self._keystream(enc_key, nonce, len(raw))
+        ct = bytes(a ^ b for a, b in zip(raw, stream))
+        tag = hmac.new(mac_key, b"v1|" + context.encode("utf-8") + salt + nonce + ct, hashlib.sha256).hexdigest()
+        return f"v1:{base64.b64encode(salt).decode('ascii')}:{base64.b64encode(nonce).decode('ascii')}:{base64.b64encode(ct).decode('ascii')}:{tag}"
+
+    def decrypt_text(self, token: str, context: str = "default") -> str | None:
+        if not token or not token.startswith("v1:"):
+            return None
+        try:
+            _, s_b64, n_b64, c_b64, tag = token.split(":", 4)
+            salt = base64.b64decode(s_b64)
+            nonce = base64.b64decode(n_b64)
+            ct = base64.b64decode(c_b64)
+            enc_key, mac_key = self._derive_keys(context, salt)
+            expected = hmac.new(mac_key, b"v1|" + context.encode("utf-8") + salt + nonce + ct, hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(expected, tag):
+                return None
+            stream = self._keystream(enc_key, nonce, len(ct))
+            pt = bytes(a ^ b for a, b in zip(ct, stream))
+            return pt.decode("utf-8")
+        except Exception:
+            return None
+
+
 class SessionTokenManager:
-    """Stateless HMAC-SHA256 signed session tokens for isolated private user profiles (serverless-safe)."""
+    """Stateless HMAC-SHA256 signed session, 2FA pre-auth, and Vault-unlock tokens (serverless-safe)."""
 
     def __init__(self, secret_key: bytes | None = None) -> None:
         if secret_key is not None:
@@ -394,12 +573,21 @@ class SessionTokenManager:
             else:
                 self._secret = secrets.token_bytes(32)
 
-    def issue_session(self, user_id: int, username: str, space_id: str, token_version: int = 1, ttl_seconds: int = 86400) -> str:
+    def issue_session(
+        self,
+        user_id: int,
+        username: str,
+        space_id: str,
+        token_version: int = 1,
+        ttl_seconds: int = 86400,
+        purpose: str = "session",
+    ) -> str:
         payload = {
             "uid": int(user_id),
             "usr": str(username),
             "spc": str(space_id),
             "ver": int(token_version),
+            "typ": str(purpose),
             "exp": int(time.time()) + ttl_seconds,
             "jti": secrets.token_hex(8),
         }
@@ -407,7 +595,7 @@ class SessionTokenManager:
         sig = hmac.new(self._secret, b64.encode("utf-8"), hashlib.sha256).hexdigest()
         return f"{b64}.{sig}"
 
-    def verify_session(self, token: str) -> dict[str, Any] | None:
+    def verify_session(self, token: str, expected_purpose: str = "session") -> dict[str, Any] | None:
         if not token or "." not in token:
             return None
         b64, sig = token.split(".", 1)
@@ -418,6 +606,8 @@ class SessionTokenManager:
             padded = b64 + "=" * (-len(b64) % 4)
             data = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
             if not isinstance(data, dict) or int(data.get("exp", 0)) < int(time.time()):
+                return None
+            if str(data.get("typ") or "session") != expected_purpose:
                 return None
             return data
         except Exception:
