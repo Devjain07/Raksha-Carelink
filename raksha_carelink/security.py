@@ -165,6 +165,51 @@ def compute_audit_hash(
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def validate_pin_format(pin: str) -> tuple[bool, str]:
+    """Validate that a Family Safe-PIN or Duress PIN is 4 to 8 digits."""
+    clean = str(pin or "").strip()
+    if not re.fullmatch(r"\d{4,8}", clean):
+        return False, "PIN must be 4 to 8 digits (0-9)."
+    return True, clean
+
+
+def hash_pin(pin: str, salt_hex: str | None = None) -> tuple[str, str]:
+    """Derive PBKDF2-HMAC-SHA256 hash for a 4-8 digit PIN with per-workspace random salt."""
+    salt = bytes.fromhex(salt_hex) if salt_hex else secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", pin.strip().encode("utf-8"), salt, 100_000).hex()
+    return salt.hex(), digest
+
+
+def verify_pin(pin: str, salt_hex: str, expected_hash_hex: str) -> bool:
+    """Constant-time verification of a PIN against stored PBKDF2-HMAC-SHA256 hash."""
+    if not pin or not salt_hex or not expected_hash_hex:
+        return False
+    try:
+        _, candidate = hash_pin(pin, salt_hex)
+    except ValueError:
+        return False
+    return hmac.compare_digest(candidate, expected_hash_hex)
+
+
+def compute_evidence_seal(
+    case_id: str,
+    created_at: str,
+    input_type: str,
+    extracted_url: str,
+    risk_score: int,
+    content: str,
+) -> str:
+    """Compute deterministic SHA-256 evidence seal for 1930 / Chakshu cybercrime filings."""
+    raw = f"{case_id}|{created_at}|{input_type}|{extracted_url}|{risk_score}|{content}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def compute_sos_verification(sos_ref: str, created_at: str, sms_payload: str) -> str:
+    """Compute tamper-evident SHA-256 checksum for an emergency SOS dispatch."""
+    raw = f"{sos_ref}|{created_at}|{sms_payload}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
 def build_security_headers() -> dict[str, str]:
     """Return strict OWASP-hardened HTTP response headers."""
     return {

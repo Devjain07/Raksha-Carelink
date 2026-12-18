@@ -23,12 +23,15 @@ from raksha_carelink.db import Database, sanitize_space_id
 from raksha_carelink.engines import (
     build_fhir_r4_bundle,
     build_referral_payload,
+    build_sos_sms_payload,
     classify_scam_input,
     compute_mews_score,
     decode_sms_token,
     evaluate_maternal_trauma,
     evaluate_recovery_vital,
     inspect_caller_or_apk,
+    inspect_upi_payload,
+    inspect_url,
     parse_discharge_summary,
     recommend_hospital,
 )
@@ -124,6 +127,131 @@ class RakshaCareLinkEngineTests(unittest.TestCase):
         self.assertEqual(draft["medications"][1]["reconcile"], "DISCONTINUED")
         self.assertEqual(evaluate_recovery_vital(180, 108, 89, 140, "chest pain"), "RED")
         self.assertEqual(evaluate_recovery_vital(128, 82, 97, 120, ""), "GREEN")
+
+    def test_advanced_scam_upi_ussd_url_blocklist_and_sos_redaction(self) -> None:
+        # 1. UPI QR hidden amount tampering & collect trap
+        tamper_upi = inspect_upi_payload(
+            "upi://pay?pa=kyc-verify@ybl&pn=SBI%20Verification&am=49999&tn=Rs%201%20KYC%20Test",
+            context="Pay Rs 1 to verify KYC",
+        )
+        self.assertEqual(tamper_upi["verdict"], "Scam")
+        self.assertGreaterEqual(tamper_upi["risk_score"], 80)
+        self.assertTrue(any("Amount Tampering" in i for i in tamper_upi["indicators"]))
+
+        collect_upi = inspect_upi_payload("refund.care@okaxis", context="Enter PIN to receive cashback")
+        self.assertEqual(collect_upi["verdict"], "Scam")
+
+        # 2. USSD call-forwarding hijack & double-extension malware
+        ussd_res = inspect_caller_or_apk("*401*9876543210#")
+        self.assertEqual(ussd_res["verdict"], "Scam")
+        self.assertTrue(any("Call-Forwarding" in i for i in ussd_res["indicators"]))
+
+        dbl_apk = inspect_caller_or_apk("RTO_Challan.pdf.apk")
+        self.assertEqual(dbl_apk["verdict"], "Scam")
+        self.assertEqual(dbl_apk["risk_score"], 100)
+        self.assertTrue(any("Double-Extension" in i for i in dbl_apk["indicators"]))
+
+        # 3. Lookalike official registry & '@' authority phishing vs clean official domain
+        url_score_fake, url_flags_fake = inspect_url("https://sbi-kyc-help.co.in/verify")
+        self.assertGreaterEqual(url_score_fake, 35)
+        self.assertTrue(any("Outside Verified Registry" in f for f in url_flags_fake))
+
+        url_score_at, url_flags_at = inspect_url("https://sbi.co.in@evil-phish.com/login")
+        self.assertGreaterEqual(url_score_at, 45)
+        self.assertTrue(any("Credential Authority" in f for f in url_flags_at))
+
+        url_score_ok, _ = inspect_url("https://onlinesbi.sbi/personal")
+        self.assertEqual(url_score_ok, 0)
+
+        # 4. Voice-clone relative emergency & personal quarantine blocklist
+        vc = classify_scam_input("WhatsApp", "Papa I lost my phone, don't call my old number! Send money urgently via UPI.")
+        self.assertEqual(vc["verdict"], "Scam")
+        self.assertEqual(len(vc["evidence_hash"]), 64)
+
+        self.db.add_blocklist_item("Phone Number", "+91-99887-76655", "Impersonated bank fraudster")
+        bl = self.db.get_blocklist()
+        blocked_hit = inspect_caller_or_apk("+91 99887 76655", blocklist=bl)
+        self.assertEqual(blocked_hit["verdict"], "Scam")
+        self.assertEqual(blocked_hit["risk_score"], 100)
+
+        # 5. Medical privacy redaction in SOS SMS payload
+        profile = self.db.get_bundle()["profile"]
+        redacted_sms = build_sos_sms_payload(profile, "Rampur Home", 26.92, 81.19, redact_medical=True, sos_ref="SOS-A1B2")
+        self.assertIn("SOS-A1B2", redacted_sms)
+        self.assertNotIn(profile["abha_id"], redacted_sms)
+        self.assertNotIn("Penicillin", redacted_sms)
+
+    def test_existing_db_migration_and_standalone_js_runtime(self) -> None:
+        # Simulate migrating an older SQLite database missing new columns/tables
+        import sqlite3
+
+        old_db_path = Path(self.tmp.name) / "legacy.db"
+        conn = sqlite3.connect(old_db_path)
+        conn.executescript(
+            """
+            CREATE TABLE citizen_profile (
+                id INTEGER PRIMARY KEY CHECK (id = 1), full_name TEXT, age INTEGER, gender TEXT,
+                blood_group TEXT, abha_id TEXT, pmjay_eligible INTEGER, village_or_city TEXT,
+                allergies_json TEXT, chronic_conditions_json TEXT, trusted_contacts_json TEXT,
+                emergency_note TEXT, updated_at TEXT
+            );
+            CREATE TABLE scam_scans (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, case_id TEXT UNIQUE, input_type TEXT, content TEXT,
+                extracted_url TEXT, screenshot_preview TEXT, verdict TEXT, risk_score INTEGER,
+                indicators_json TEXT, plain_explanation TEXT, hindi_explanation TEXT,
+                report_1930_summary TEXT, case_status TEXT, reported_1930 INTEGER,
+                cyber_ack_number TEXT, upi_utr TEXT, created_at TEXT
+            );
+            CREATE TABLE sos_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, trigger_source TEXT, latitude REAL,
+                longitude REAL, location_label TEXT, sms_payload TEXT, active INTEGER,
+                created_at TEXT, resolved_at TEXT
+            );
+            """
+        )
+        conn.close()
+        migrated = Database(old_db_path)
+        bundle = migrated.get_bundle()
+        self.assertIn("sos_security", bundle)
+        self.assertIn("threat_blocklist", bundle)
+        self.assertIn("safety_checkins", bundle)
+
+        # Execute public/js/standalone_engine.js end-to-end under Node with mocked localStorage
+        import subprocess
+
+        js_probe = """
+        const store = {};
+        globalThis.localStorage = {
+          getItem: (k) => (k in store ? store[k] : null),
+          setItem: (k, v) => { store[k] = String(v); },
+          removeItem: (k) => { delete store[k]; },
+        };
+        import('./public/js/standalone_engine.js').then((mod) => {
+          const h = mod.handleStandaloneRequest;
+          const upi = h('/api/scams/inspect-upi', 'POST', { upi_input: 'upi://pay?pa=kyc@ybl&am=25000&tn=Rs%201%20Verify' });
+          if (upi.verdict !== 'Scam') throw new Error('Expected Scam UPI');
+          h('/api/sos/security', 'POST', { safe_pin: '2468', duress_pin: '9753', pin_lock_enabled: true });
+          const sos = h('/api/sos', 'POST', { silent_mode: true, location_label: 'Sitapur' });
+          const dur = h('/api/sos/resolve', 'POST', { id: sos.id, pin: '9753' });
+          if (!dur.duress_silent || !dur.masked_safe) throw new Error('Expected duress silent');
+          const b1 = h('/api/bundle', 'GET');
+          if (!b1.sos_events.find((x) => x.id === sos.id && x.active === 1 && x.duress_triggered === 1)) {
+            throw new Error('Expected active duress SOS in bundle');
+          }
+          const okRes = h('/api/sos/resolve', 'POST', { id: sos.id, pin: '2468' });
+          if (okRes.duress_silent) throw new Error('Expected real Safe-PIN resolve');
+          console.log('STANDALONE_JS_OK');
+        }).catch((e) => { console.error(e); process.exit(1); });
+        """
+        proc = subprocess.run(
+            ["node", "--input-type=module", "-e", js_probe],
+            cwd=str(PROJECT_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+        self.assertIn("STANDALONE_JS_OK", proc.stdout)
 
 
 class RakshaCareLinkSecurityAndApiTests(unittest.TestCase):
@@ -387,6 +515,144 @@ class RakshaCareLinkSecurityAndApiTests(unittest.TestCase):
 
         status, _, _ = self._req("/api/demo/reset", method="POST", payload={})
         self.assertEqual(status, 200)
+
+    def test_sos_pin_duress_deadman_upi_and_blocklist_api(self) -> None:
+        self._fetch_csrf()
+
+        # 1. Configure Safe-PIN + Duress PIN + Redaction; ensure matching PINs are rejected
+        status, _, _ = self._req(
+            "/api/sos/security",
+            method="POST",
+            payload={"safe_pin": "1234", "duress_pin": "1234", "pin_lock_enabled": True},
+        )
+        self.assertEqual(status, 400)
+
+        status, sec_raw, _ = self._req(
+            "/api/sos/security",
+            method="POST",
+            payload={"safe_pin": "1234", "duress_pin": "9999", "pin_lock_enabled": True, "redact_medical_sms": True},
+        )
+        self.assertEqual(status, 200)
+        sec_data = json.loads(sec_raw.decode("utf-8"))["sos_security"]
+        self.assertTrue(sec_data["pin_lock_enabled"])
+        self.assertTrue(sec_data["has_duress_pin"])
+        self.assertTrue(sec_data["redact_medical_sms"])
+        self.assertNotIn("safe_pin_hash", sec_data)
+        self.assertNotIn("salt", sec_data)
+
+        # 2. Trigger Silent Covert SOS and verify medical redaction + PIN enforcement
+        status, sos_raw, _ = self._req(
+            "/api/sos",
+            method="POST",
+            payload={"silent_mode": True, "location_label": "Barabanki Market"},
+        )
+        self.assertEqual(status, 201)
+        sos_created = json.loads(sos_raw.decode("utf-8"))
+        sos_id = sos_created["id"]
+        self.assertTrue(sos_created["silent_mode"])
+        self.assertTrue(sos_created["redact_medical"])
+        self.assertNotIn("91-4821-7730-1194", sos_created["sms_payload"])
+
+        # Missing or wrong PIN -> 403
+        status, _, _ = self._req("/api/sos/resolve", method="POST", payload={"id": sos_id, "pin": "0000"})
+        self.assertEqual(status, 403)
+
+        # Duress PIN -> 200 masked_safe=True, while SOS stays active with duress_triggered=1
+        status, dur_raw, _ = self._req("/api/sos/resolve", method="POST", payload={"id": sos_id, "pin": "9999"})
+        self.assertEqual(status, 200)
+        dur_res = json.loads(dur_raw.decode("utf-8"))
+        self.assertTrue(dur_res["masked_safe"])
+        self.assertTrue(dur_res["duress_silent"])
+
+        status, b_raw, _ = self._req("/api/bundle")
+        bundle = json.loads(b_raw.decode("utf-8"))
+        target_sos = next(s for s in bundle["sos_events"] if s["id"] == sos_id)
+        self.assertEqual(target_sos["active"], 1)
+        self.assertEqual(target_sos["duress_triggered"], 1)
+
+        # Real Safe-PIN resolves SOS cleanly
+        status, ok_raw, _ = self._req("/api/sos/resolve", method="POST", payload={"id": sos_id, "pin": "1234"})
+        self.assertEqual(status, 200)
+        self.assertFalse(json.loads(ok_raw.decode("utf-8"))["duress_silent"])
+
+        # 3. Countdown Cancel Duress Trap
+        status, c_raw, _ = self._req("/api/sos/cancel-countdown", method="POST", payload={"pin": "9999"})
+        self.assertEqual(status, 200)
+        c_res = json.loads(c_raw.decode("utf-8"))
+        self.assertTrue(c_res["duress_silent"])
+        status, _, _ = self._req("/api/sos/resolve", method="POST", payload={"id": c_res["sos_id"], "pin": "1234"})
+        self.assertEqual(status, 200)
+
+        # 4. Scam Safe-Hold + Evidence Seal + Blocklist + UPI Auditor
+        status, scam_raw, _ = self._req(
+            "/api/scams/classify",
+            method="POST",
+            payload={"input_type": "SMS", "content": "Dial *401*9988776655# immediately for KYC!"},
+        )
+        self.assertEqual(status, 201)
+        scam_obj = json.loads(scam_raw.decode("utf-8"))
+        self.assertEqual(scam_obj["safe_hold_locked"], 1)
+        self.assertEqual(len(scam_obj["evidence_hash"]), 64)
+
+        status, _, _ = self._req("/api/scams/release-hold", method="POST", payload={"id": scam_obj["id"], "pin": "1234"})
+        self.assertEqual(status, 200)
+
+        status, upi_raw, _ = self._req(
+            "/api/scams/inspect-upi",
+            method="POST",
+            payload={"upi_input": "upi://pay?pa=rbi-refund@ybl&am=15000&tn=Verify%201"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(upi_raw.decode("utf-8"))["verdict"], "Scam")
+
+        status, bl_raw, _ = self._req(
+            "/api/scams/blocklist",
+            method="POST",
+            payload={"indicator_type": "UPI ID", "indicator_value": "rbi-refund@ybl", "reason": "Scam UPI"},
+        )
+        self.assertEqual(status, 201)
+        bl_id = json.loads(bl_raw.decode("utf-8"))["id"]
+        status, _, _ = self._req("/api/scams/blocklist/remove", method="POST", payload={"id": bl_id, "pin": "1234"})
+        self.assertEqual(status, 200)
+
+        # 5. Dead-Man's Check-In Timer: confirm & auto-trigger on expiration
+        status, ck_raw, _ = self._req(
+            "/api/sos/checkin-timer",
+            method="POST",
+            payload={"label": "Unknown Call Watch", "duration_seconds": 300},
+        )
+        self.assertEqual(status, 201)
+        ck_id = json.loads(ck_raw.decode("utf-8"))["id"]
+        status, _, _ = self._req("/api/sos/checkin-confirm", method="POST", payload={"id": ck_id, "pin": "1234"})
+        self.assertEqual(status, 200)
+
+        # Arm an already-expired check-in in DB and confirm /api/bundle auto-fires SOS
+        with self.server.db.connect() as conn:  # type: ignore[attr-defined]
+            conn.execute(
+                """
+                INSERT INTO safety_checkins (label, duration_seconds, expires_at, status, created_at)
+                VALUES ('Overdue Walk', 10, '2020-01-01T00:00:00+00:00', 'ARMED', '2020-01-01T00:00:00+00:00')
+                """
+            )
+        status, b2_raw, _ = self._req("/api/bundle")
+        self.assertEqual(status, 200)
+        b2 = json.loads(b2_raw.decode("utf-8"))
+        self.assertTrue(any("Dead-Man Safety Timer Expired" in s["trigger_source"] and s["active"] == 1 for s in b2["sos_events"]))
+
+        # 6. Brute-force PIN lockout after 5 bad attempts -> 429
+        any_sos_id = next(s["id"] for s in b2["sos_events"] if s["active"] == 1)
+        got_locked = False
+        for _ in range(6):
+            st_code, _, _ = self._req("/api/sos/resolve", method="POST", payload={"id": any_sos_id, "pin": "0000"})
+            if st_code == 429:
+                got_locked = True
+                break
+        self.assertTrue(got_locked)
+
+        # 7. Verify SHA-256 tamper-evident audit chain stays intact across all security actions
+        status, chain_raw, _ = self._req("/api/security/verify-chain", method="POST", payload={})
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(chain_raw.decode("utf-8"))["valid"])
 
     def test_multi_family_workspaces_and_telemetry_isolation(self) -> None:
         self._fetch_csrf()

@@ -55,7 +55,200 @@ const SCAM_QUIZ = [
     answer: "SAFE",
     lesson: "SAFE PATTERN: Verified '-S' / '-T' / '-G' header, zero panic deadline, and directs you to open your official app yourself.",
   },
+  {
+    id: "q4",
+    prompt: "A caller claims to be a courier/telecom officer and asks you to dial '*401*9876543210#' on your keypad to reactivate parcel delivery.",
+    hindi_prompt: "कॉल करने वाला कूरियर अधिकारी बनकर कहता है कि डिलीवरी के लिए '*401*9876543210#' डायल करें।",
+    answer: "SCAM",
+    lesson: "TRAP! Dialing *401* or **21* forwards ALL your incoming calls and bank OTPs to the scammer! Dial ##002# immediately to cancel call forwarding.",
+  },
+  {
+    id: "q5",
+    prompt: "A 'Police Video Call' orders you to lock your door, stay on video, and NOT tell your family while paying a 'security verification deposit'.",
+    hindi_prompt: "वीडियो कॉल पर नकली पुलिस कहती है कि परिवार को कुछ न बताएं और 'वेरिफिकेशन डिपॉज़िट' तुरंत भेजें।",
+    answer: "SCAM",
+    lesson: "TRAP! Real police NEVER conduct 'Digital Arrest' on WhatsApp/Skype or demand secrecy from family. Use Raksha Silent SOS or Duress PIN immediately!",
+  },
 ];
+
+const OFFICIAL_DOMAINS_CLIENT = [
+  "sbi.co.in", "onlinesbi.sbi", "hdfcbank.com", "icicibank.com", "axisbank.com",
+  "abdm.gov.in", "nha.gov.in", "pmjay.gov.in", "uidai.gov.in", "cybercrime.gov.in",
+  "sancharsaathi.gov.in", "npci.org.in", "digilocker.gov.in", "gov.in", "nic.in",
+];
+const SPOOF_WORDS_CLIENT = ["sbi", "hdfc", "icici", "axis", "abha", "pmjay", "ayushman", "rbi", "police", "kyc", "upi", "uidai", "trai", "customs"];
+const CONSUMER_UPI_CLIENT = ["@ybl", "@oksbi", "@okaxis", "@okicici", "@okhdfcbank", "@paytm", "@ibl", "@axl", "@upi", "@apl"];
+
+function clientSealHash(text) {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  const s = String(text || "");
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
+  }
+  return `${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0")}`.repeat(4);
+}
+
+function hashClientPin(pin, salt) {
+  let acc = `${salt}:${pin}:raksha-pin-v1`;
+  for (let i = 0; i < 64; i += 1) {
+    acc = clientSealHash(`${acc}:${i}`);
+  }
+  return acc;
+}
+
+function normalizeThreatClient(val) {
+  const raw = String(val || "").trim().toLowerCase();
+  if (!raw) return "";
+  if (raw.startsWith("http://") || raw.startsWith("https://") || raw.startsWith("www.")) {
+    try {
+      return new URL(raw.startsWith("http") ? raw : `http://${raw}`).hostname.toLowerCase();
+    } catch {
+      return raw;
+    }
+  }
+  if (raw.startsWith("upi://")) {
+    try {
+      const u = new URL(raw);
+      return (u.searchParams.get("pa") || raw).trim().toLowerCase();
+    } catch {
+      return raw;
+    }
+  }
+  const compact = raw.replace(/[\s\-()]/g, "");
+  if (/^\+?\d{7,15}$/.test(compact)) return compact;
+  return raw;
+}
+
+function matchBlocklistClient(candidates, blocklist) {
+  const norms = candidates.filter(Boolean).map(normalizeThreatClient);
+  const joined = candidates.filter(Boolean).join(" ").toLowerCase();
+  const hits = [];
+  for (const item of blocklist || []) {
+    const nv = String(item.normalized_value || normalizeThreatClient(item.indicator_value)).toLowerCase();
+    if (!nv) continue;
+    if (norms.includes(nv) || (nv.length >= 5 && joined.includes(nv))) {
+      hits.push(item.indicator_value || nv);
+    }
+  }
+  return [...new Set(hits)];
+}
+
+function isOfficialDomainClient(host) {
+  const h = String(host || "").toLowerCase().replace(/\.$/, "");
+  return OFFICIAL_DOMAINS_CLIENT.some((d) => h === d || h.endsWith(`.${d}`));
+}
+
+function inspectUrlClient(url) {
+  if (!url) return { score: 0, flags: [] };
+  const norm = /^https?:\/\//i.test(url.trim()) ? url.trim() : `http://${url.trim()}`;
+  let parsed;
+  try {
+    parsed = new URL(norm);
+  } catch {
+    return { score: 25, flags: ["Malformed / Suspicious URL Syntax"] };
+  }
+  const host = (parsed.hostname || "").toLowerCase();
+  let score = 0;
+  const flags = [];
+  if (/[\u200b-\u200f\u2060\ufeff]/.test(url)) { score += 36; flags.push("Invisible Zero-Width Character Obfuscation in URL"); }
+  if (parsed.username || /@/.test(parsed.host)) { score += 45; flags.push("Deceptive '@' Credential Authority Phishing URL"); }
+  if (norm.toLowerCase().startsWith("http://")) { score += 14; flags.push("Unencrypted HTTP Link (Not HTTPS)"); }
+  if (host.includes("xn--") || /[^\x00-\x7f]/.test(host)) { score += 34; flags.push("Internationalized Homograph / Punycode Spoof Domain"); }
+  if (/\.(xyz|top|tk|ml|ga|cf|click|info|co|buzz|loan|work)$/i.test(host)) { score += 28; flags.push(`High-Risk Unverified Domain Extension (${host})`); }
+  if (/(bit\.ly|tinyurl\.com|t\.co|cutt\.ly|rb\.gy|is\.gd|shorturl\.at|ow\.ly)/i.test(host)) { score += 25; flags.push("Hidden Shortened URL Redirect"); }
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) { score += 35; flags.push("Raw IP Address Link Instead of Official Domain"); }
+  if (SPOOF_WORDS_CLIENT.some((k) => host.includes(k)) && !isOfficialDomainClient(host)) {
+    score += 35;
+    flags.push(`Lookalike Official Brand/Gov Impersonation Outside Verified Registry (${host})`);
+  }
+  if (host.split(".").length >= 5 || (host.match(/-/g) || []).length >= 3) {
+    score += 20;
+    flags.push("Suspicious Subdomain Stacking or Hyphen-Stuffed Phishing Host");
+  }
+  if (/[?&](?:redirect|next|url|target)=https?/i.test(norm)) { score += 22; flags.push("Open-Redirect Obfuscated Destination Parameter"); }
+  if (/\.(apk|exe|bat|scr|vbs|ps1|msi)$/i.test(url.trim())) { score += 52; flags.push("Direct Executable / .apk Download Link (OTP Stealer Risk)"); }
+  return { score, flags };
+}
+
+function inspectUpiClient(rawInput, context = "", blocklist = []) {
+  const raw = String(rawInput || "").trim();
+  const lowAll = `${raw} ${context}`.toLowerCase();
+  let vpa = raw;
+  let payeeName = "";
+  let amountStr = "";
+  let amountVal = null;
+  let note = "";
+  let trRef = "";
+  let mcCode = "";
+
+  if (raw.toLowerCase().startsWith("upi://")) {
+    try {
+      const u = new URL(raw);
+      vpa = (u.searchParams.get("pa") || "").trim();
+      payeeName = (u.searchParams.get("pn") || "").trim();
+      amountStr = (u.searchParams.get("am") || "").trim();
+      note = (u.searchParams.get("tn") || "").trim();
+      trRef = (u.searchParams.get("tr") || "").trim();
+      mcCode = (u.searchParams.get("mc") || "").trim();
+      if (amountStr && !Number.isNaN(Number(amountStr))) amountVal = Number(amountStr);
+    } catch {
+      // Ignore parse failure
+    }
+  } else {
+    const m = raw.match(/\b([a-z0-9._-]{2,}@[a-z0-9]{2,})\b/i);
+    vpa = m ? m[1] : raw;
+  }
+
+  let score = 0;
+  const flags = [];
+  const hits = matchBlocklistClient([raw, vpa], blocklist);
+  if (hits.length) { score = 100; flags.push(`Matched Personal Quarantine Blocklist (${hits.join(", ")})`); }
+  if (/(receive|refund|cashback|prize|lottery|claim|unlock|kyc|verify)/.test(lowAll)) {
+    score += 48;
+    flags.push("UPI 'Enter PIN to Receive Money / Refund' Collect Trap");
+  }
+  const vpaLow = vpa.toLowerCase();
+  const pnLow = payeeName.toLowerCase();
+  if ([...SPOOF_WORDS_CLIENT, "cbi", "customs", "trai", "challan"].some((k) => vpaLow.includes(k) || pnLow.includes(k)) &&
+      (CONSUMER_UPI_CLIENT.some((h) => vpaLow.endsWith(h)) || vpaLow.includes("@"))) {
+    score += 38;
+    flags.push(`Unverified Consumer/Personal UPI Handle Impersonating Official Entity (${vpa || raw})`);
+  }
+  if (amountVal !== null) {
+    if (amountVal >= 5000) { score += 24; flags.push(`High Pre-Filled UPI Debit Amount (INR ${amountVal})`); }
+    if (amountVal >= 100 && /\b(rs\.?\s*1|₹\s*1|1\s*rupee|verify|kyc|test|refund)\b/i.test(`${note} ${context}`)) {
+      score += 42;
+      flags.push(`Hidden Amount Tampering: Note claims verification/₹1 while QR debits INR ${amountVal}`);
+    }
+    if (amountVal >= 1000 && !trRef && !mcCode) {
+      score += 14;
+      flags.push("Unverified Merchant QR (Missing Merchant Category MC & Transaction Ref)");
+    }
+  }
+  score = Math.min(100, score);
+  const verdict = score >= 55 ? "Scam" : score >= 22 ? "Verify" : "Likely Safe";
+  return {
+    raw_input: raw,
+    vpa,
+    payee_name: payeeName,
+    amount: amountStr,
+    note,
+    verdict,
+    risk_score: score,
+    indicators: flags.length ? [...new Set(flags)] : ["No UPI collect lure or VPA spoof detected"],
+    plain_explanation: verdict === "Scam"
+      ? "DO NOT SCAN OR ENTER UPI PIN: High-risk UPI collect trap, spoofed handle, or hidden amount tampering."
+      : verdict === "Verify"
+      ? "VERIFY PAYEE FIRST: Confirm recipient name and exact rupee amount before authorizing UPI PIN."
+      : "No UPI impersonation or amount-tampering lure found. Always verify payee name on screen before paying.",
+    hindi_explanation: verdict === "Scam"
+      ? "UPI PIN न डालें: यह नकली UPI हैंडल या पैसे काटने वाला QR जाल है।"
+      : "UPI PIN डालने से पहले प्राप्तकर्ता का नाम और राशि जरूर जांचें।",
+  };
+}
 
 const FIRST_AID = [
   {
@@ -133,14 +326,38 @@ function defaultState() {
         plain_explanation: "SCAM DETECTED: Official ABHA portals NEVER send .xyz links threatening cancellation.",
         hindi_explanation: "सावधान (धोखाधड़ी): सरकारी पोर्टल कभी ऐसे नकली .xyz लिंक नहीं भेजते।",
         report_1930_summary: "Case RKS-4091 | Fake ABHA KYC Link. Call 1930 & report on cybercrime.gov.in.",
-        case_status: "Safe-Hold Alerted",
+        case_status: "Safe-Hold Locked",
         reported_1930: 0,
         cyber_ack_number: "",
         upi_utr: "",
+        evidence_hash: clientSealHash("RKS-4091|http://abha-kyc-verify.xyz/claim"),
+        safe_hold_locked: 1,
         created_at: nowIso(-180),
       },
     ],
     sos_events: [],
+    threat_blocklist: [
+      {
+        id: 1,
+        indicator_type: "Domain / URL",
+        indicator_value: "abha-kyc-verify.xyz",
+        normalized_value: "abha-kyc-verify.xyz",
+        reason: "Known fake Ayushman ABHA phishing domain (Case RKS-4091)",
+        added_by: "Raksha Shield Seed",
+        created_at: nowIso(-180),
+      },
+    ],
+    sos_security: {
+      pin_lock_enabled: false,
+      salt: "",
+      safe_pin_hash: "",
+      duress_pin_hash: "",
+      failed_attempts: 0,
+      locked_until: "",
+      silent_default: false,
+      redact_medical_sms: false,
+    },
+    safety_checkins: [],
     hospital_beds: [
       {
         id: 1,
@@ -256,7 +473,11 @@ function loadState(spaceId = "DEMO-INDIA") {
     const raw = localStorage.getItem(key);
     if (raw) {
       const parsed = JSON.parse(raw);
-      if (!parsed.telemetry_pings) parsed.telemetry_pings = defaultState().telemetry_pings;
+      const def = defaultState();
+      if (!parsed.telemetry_pings) parsed.telemetry_pings = def.telemetry_pings;
+      if (!parsed.threat_blocklist) parsed.threat_blocklist = def.threat_blocklist;
+      if (!parsed.sos_security) parsed.sos_security = def.sos_security;
+      if (!parsed.safety_checkins) parsed.safety_checkins = [];
       return parsed;
     }
   } catch {
@@ -265,6 +486,127 @@ function loadState(spaceId = "DEMO-INDIA") {
   const init = defaultState();
   localStorage.setItem(key, JSON.stringify(init));
   return init;
+}
+
+function publicSosSec(st) {
+  const s = st.sos_security || {};
+  const isLocked = Boolean(s.locked_until && new Date(s.locked_until).getTime() > Date.now());
+  return {
+    pin_lock_enabled: Boolean(s.pin_lock_enabled),
+    has_safe_pin: Boolean(s.safe_pin_hash),
+    has_duress_pin: Boolean(s.duress_pin_hash),
+    failed_attempts: Number(s.failed_attempts || 0),
+    locked_until: s.locked_until || "",
+    is_locked: isLocked,
+    silent_default: Boolean(s.silent_default),
+    redact_medical_sms: Boolean(s.redact_medical_sms),
+  };
+}
+
+function verifyClientPin(st, pin) {
+  const s = st.sos_security || {};
+  if (!s.pin_lock_enabled || !s.safe_pin_hash) return { allowed: true, mode: "NO_PIN_REQUIRED" };
+  if (s.locked_until && new Date(s.locked_until).getTime() > Date.now()) {
+    return { allowed: false, locked: true, error: "PIN verification temporarily locked. Wait 60 seconds." };
+  }
+  const clean = String(pin || "").trim();
+  if (!clean) return { allowed: false, error: "Family Safe-PIN is required for this security action." };
+  if (hashClientPin(clean, s.salt) === s.safe_pin_hash) {
+    s.failed_attempts = 0;
+    s.locked_until = "";
+    return { allowed: true, mode: "SAFE_PIN" };
+  }
+  if (s.duress_pin_hash && s.duress_pin_hash.includes(":")) {
+    const [dSalt, dHash] = s.duress_pin_hash.split(":", 2);
+    if (hashClientPin(clean, dSalt) === dHash) {
+      s.failed_attempts = 0;
+      s.locked_until = "";
+      return { allowed: true, mode: "DURESS_PIN" };
+    }
+  }
+  s.failed_attempts = Number(s.failed_attempts || 0) + 1;
+  if (s.failed_attempts >= 5) s.locked_until = nowIso(1);
+  return {
+    allowed: false,
+    locked: s.failed_attempts >= 5,
+    error: s.failed_attempts >= 5 ? "Incorrect Safe-PIN. Cooldown lockout activated for 60s." : `Incorrect Safe-PIN (${s.failed_attempts}/5 attempts).`,
+  };
+}
+
+function buildSosSmsClient(profile, locLabel, lat, lon, redactMedical, sosRef) {
+  const loc = lat != null && lon != null ? `${locLabel} (https://maps.google.com/?q=${Number(lat).toFixed(5)},${Number(lon).toFixed(5)})` : locLabel;
+  const tag = sosRef ? ` [${sosRef}]` : "";
+  if (redactMedical) {
+    return `EMERGENCY SOS${tag}: ${profile.full_name} needs urgent help! Loc: ${loc} | Medical details shielded for privacy — call trusted contact immediately.`;
+  }
+  return `EMERGENCY SOS${tag}: ${profile.full_name} (${profile.age}y, Blood ${profile.blood_group}) needs urgent help! Loc: ${loc} | Allergies: ${(profile.allergies || []).join(", ") || "None"} | ABHA: ${profile.abha_id || "N/A"}`;
+}
+
+function insertDuressSosClient(st, source, lat = null, lon = null) {
+  const sosRef = `SOS-${Math.random().toString(16).slice(2, 6).toUpperCase()}`;
+  const redact = Boolean(st.sos_security?.redact_medical_sms);
+  const sms = buildSosSmsClient(st.profile, `DURESS COERCION ALERT @ ${st.profile.village_or_city}`, lat, lon, redact, sosRef);
+  const sos = {
+    id: Date.now() + Math.floor(Math.random() * 100),
+    sos_ref: sosRef,
+    trigger_source: source,
+    latitude: lat,
+    longitude: lon,
+    location_label: st.profile.village_or_city,
+    sms_payload: sms,
+    verification_hash: clientSealHash(`${sosRef}|${sms}`),
+    silent_mode: 1,
+    duress_triggered: 1,
+    redact_medical: redact ? 1 : 0,
+    active: 1,
+    created_at: nowIso(),
+  };
+  st.sos_events.unshift(sos);
+  st.audit_logs.unshift({
+    id: Date.now(),
+    timestamp: nowIso(),
+    actor: "DURESS_GUARD",
+    action: "SILENT_COERCION_SOS",
+    target: sosRef,
+    client_ip: "device",
+    outcome: "DURESS_ACTIVE",
+    prev_hash: st.audit_logs[0]?.entry_hash || "GENESIS",
+    entry_hash: clientSealHash(`DURESS|${sosRef}`),
+  });
+  return sos.id;
+}
+
+function evaluateExpiredCheckinsClient(st) {
+  const triggered = [];
+  const nowMs = Date.now();
+  for (const ck of st.safety_checkins || []) {
+    if (ck.status === "ARMED" && new Date(ck.expires_at).getTime() <= nowMs) {
+      const sosRef = `SOS-${Math.random().toString(16).slice(2, 6).toUpperCase()}`;
+      const redact = Boolean(st.sos_security?.redact_medical_sms);
+      const sms = buildSosSmsClient(st.profile, `MISSED CHECK-IN: ${ck.label} @ ${st.profile.village_or_city}`, null, null, redact, sosRef);
+      const sos = {
+        id: Date.now() + Math.floor(Math.random() * 100),
+        sos_ref: sosRef,
+        trigger_source: `Dead-Man Safety Timer Expired (${ck.label})`,
+        latitude: null,
+        longitude: null,
+        location_label: st.profile.village_or_city,
+        sms_payload: sms,
+        verification_hash: clientSealHash(`${sosRef}|${sms}`),
+        silent_mode: 0,
+        duress_triggered: 0,
+        redact_medical: redact ? 1 : 0,
+        active: 1,
+        created_at: nowIso(),
+      };
+      st.sos_events.unshift(sos);
+      ck.status = "TRIGGERED_SOS";
+      ck.sos_event_id = sos.id;
+      ck.completed_at = nowIso();
+      triggered.push(sos.id);
+    }
+  }
+  return triggered;
 }
 
 function saveState(st, spaceId = "DEMO-INDIA") {
@@ -307,6 +649,8 @@ export function handleStandaloneRequest(path, method = "GET", bodyObj = null, sp
   checkWafClient(queryStr);
 
   if (method === "GET" && pathname === "/api/bundle") {
+    const fired = evaluateExpiredCheckinsClient(st);
+    if (fired.length) saveState(st, spaceId);
     const taken = st.recovery_logs.filter((l) => l.status === "taken").length;
     const missed = st.recovery_logs.filter((l) => l.status === "missed").length;
     const pct = taken + missed ? Math.round((taken / (taken + missed)) * 100) : 100;
@@ -315,6 +659,7 @@ export function handleStandaloneRequest(path, method = "GET", bodyObj = null, sp
       workspace_id: spaceId,
       cloud_kv_configured: false,
       ...st,
+      sos_security: publicSosSec(st),
       referral_metrics: {
         total: st.referrals.length,
         closed_loop_count: closed,
@@ -329,6 +674,14 @@ export function handleStandaloneRequest(path, method = "GET", bodyObj = null, sp
       fhir_sample: buildClientFhir(st.referrals[0]),
       _standaloneClient: true,
     };
+  }
+
+  if (method === "GET" && pathname === "/api/scams/blocklist") {
+    return { blocklist: st.threat_blocklist || [] };
+  }
+
+  if (method === "GET" && pathname === "/api/sos/security") {
+    return publicSosSec(st);
   }
 
   if (method === "GET" && pathname === "/api/pairing-qr.svg") {
@@ -426,32 +779,68 @@ export function handleStandaloneRequest(path, method = "GET", bodyObj = null, sp
   }
 
   if (method === "POST" && pathname === "/api/scams/classify") {
-    const txt = `${bodyObj.content || ""} ${bodyObj.url || ""}`.toLowerCase();
+    const combined = `${bodyObj.content || ""} ${bodyObj.url || ""}`.trim();
+    const txt = combined.toLowerCase();
     let score = 0;
     const ind = [];
-    if (/(otp|pin|cvv)/.test(txt)) { score += 45; ind.push("Requests Secret OTP / PIN"); }
-    if (/(anydesk|teamviewer|apk)/.test(txt)) { score += 50; ind.push("Remote Takeover / .apk Trap"); }
-    if (/(digital arrest|kyc|abha|urgent|freeze)/.test(txt)) { score += 35; ind.push("Urgency / Gov Spoof"); }
-    if (/\.xyz|\.tk|http:\/\//.test(txt)) { score += 28; ind.push("Suspicious Unverified Link"); }
+    if (/\b(otp|cvv|pin|mpin|upi ?pin|atm ?pin)\b/.test(txt)) { score += 42; ind.push("Requests Secret OTP / Banking PIN"); }
+    if (/\b(anydesk|teamviewer|quicksupport|rustdesk|screen ?share)\b/.test(txt)) { score += 48; ind.push("Remote Screen-Share Takeover Trap"); }
+    if (/\b(abha|ayushman|pm-?jay|kyc|aadhaar|pan ?card|e-?challan|electricity.*disconnect|jeevan ?pramaan|pension)\b/.test(txt)) { score += 28; ind.push("Government / Bank / Utility Impersonation"); }
+    if (/\b(digital ?arrest|cbi|ncb|customs|parcel seized|drugs found|police ?case|warrant)\b/.test(txt)) { score += 44; ind.push("Fear / Digital Arrest Extortion Script"); }
+    if (/\b(urgent(?:ly)?|within \d+ ?(hour|hr|min)|immediately|last warning|cancel|freeze|suspend|block)\b/.test(txt)) { score += 24; ind.push("Artificial Panic Deadline"); }
+    if (/\b(don'?t tell|keep secret|stay on (?:the )?call|do not disconnect|no family)\b/.test(txt)) { score += 36; ind.push("Isolation & Secrecy Coercion"); }
+    if (/(\*401\*|\*\*21\*|\*\*61\*|\*\*67\*|call ?forward(?:ing)?|divert.*otp)/.test(txt)) { score += 58; ind.push("USSD Call-Forwarding / OTP Hijack Trap (*401*/**21*)"); }
+    if (/\b(lost (?:my )?phone|calling from (?:friend|new|hospital) number|don'?t call my old number)\b/.test(txt)) { score += 42; ind.push("Voice-Clone / Impersonated Relative Emergency Lure"); }
+    if (/\b(telegram.*task|like and earn|prepaid task|double.*money|guaranteed.*profit)\b/.test(txt)) { score += 36; ind.push("Fake Task / Telegram Investment Fraud"); }
+    if (/\b(fedex|dhl|blue ?dart)\b.*\b(parcel|customs|illegal|aadhaar|seized)\b/.test(txt)) { score += 45; ind.push("Fake Courier / Customs Parcel Extortion"); }
+    if (/\.(apk|exe|bat|scr|vbs|ps1|msi)\b/.test(txt)) { score += 55; ind.push("Malicious Executable / .apk Sideloading Trap"); }
+
+    const urlMatch = combined.match(/(https?:\/\/[^\s]+|www\.[^\s]+)/i);
+    const extractedUrl = String(bodyObj.url || (urlMatch ? urlMatch[1] : "")).trim();
+    const uRes = inspectUrlClient(extractedUrl);
+    score += uRes.score;
+    ind.push(...uRes.flags);
+
+    const upiM = combined.match(/(upi:\/\/pay\?[^\s]+|\b[a-z0-9._-]{2,}@[a-z0-9]{2,}\b)/i);
+    const upiTarget = upiM ? upiM[1] : "";
+    if (upiTarget) {
+      const upiRes = inspectUpiClient(upiTarget, combined, st.threat_blocklist);
+      if (upiRes.risk_score > 0) {
+        score += upiRes.risk_score;
+        ind.push(...upiRes.indicators);
+      }
+    }
+
+    const blHits = matchBlocklistClient([bodyObj.content, extractedUrl, upiTarget], st.threat_blocklist);
+    if (blHits.length) {
+      score = 100;
+      ind.unshift(`Matched Personal Quarantine Blocklist (${blHits.join(", ")})`);
+    }
+
     score = Math.min(100, score);
     const verdict = score >= 55 ? "Scam" : score >= 22 ? "Verify" : "Likely Safe";
     const caseId = `RKS-${Math.floor(1000 + Math.random() * 9000)}`;
+    const now = nowIso();
+    const evidenceHash = clientSealHash(`${caseId}|${now}|${extractedUrl}|${score}|${bodyObj.content || ""}`);
+    const uniqueInd = [...new Set(ind)];
     const item = {
       id: Date.now(),
       case_id: caseId,
       input_type: bodyObj.input_type || "WhatsApp / SMS",
       content: bodyObj.content || bodyObj.url,
-      extracted_url: bodyObj.url || "",
+      extracted_url: extractedUrl,
       screenshot_preview: bodyObj.screenshot_preview || "",
       verdict,
       risk_score: score,
-      indicators: ind.length ? ind : ["No fraud markers detected"],
+      indicators: uniqueInd.length ? uniqueInd : ["No fraud markers detected"],
       plain_explanation: verdict === "Scam" ? "SCAM DETECTED: Do NOT share OTP or tap links. Call 1930." : verdict === "Verify" ? "VERIFY CAREFULLY before acting." : "LIKELY SAFE: No common fraud signals found.",
       hindi_explanation: verdict === "Scam" ? "सावधान: यह धोखाधड़ी है। 1930 पर रिपोर्ट करें।" : "सुरक्षित या सत्यापन योग्य संदेश।",
-      report_1930_summary: `Case ${caseId} | Verdict: ${verdict} (${score}/100) | Excerpt: ${String(bodyObj.content || "").slice(0, 140)}`,
-      case_status: verdict === "Scam" ? "Safe-Hold Alerted" : "Closed Safe",
+      report_1930_summary: `Case ${caseId} | Verdict: ${verdict} (${score}/100) | URL: ${extractedUrl || "None"} | Seal: ${evidenceHash.slice(0, 16)} | Excerpt: ${String(bodyObj.content || "").slice(0, 140)}`,
+      case_status: verdict === "Scam" ? "Safe-Hold Locked" : verdict === "Verify" ? "Pending Verify" : "Closed Safe",
       reported_1930: 0,
-      created_at: nowIso(),
+      evidence_hash: evidenceHash,
+      safe_hold_locked: verdict === "Scam" ? 1 : 0,
+      created_at: now,
     };
     st.scam_scans.unshift(item);
     saveState(st, spaceId);
@@ -459,16 +848,117 @@ export function handleStandaloneRequest(path, method = "GET", bodyObj = null, sp
   }
 
   if (method === "POST" && pathname === "/api/scams/check-caller-apk") {
-    const id = String(bodyObj.identifier || "");
-    const isScam = /\.apk|\+92|\+44/i.test(id);
+    const raw = String(bodyObj.identifier || "").trim();
+    const low = `${raw} ${bodyObj.context || ""}`.toLowerCase();
+    let score = 0;
+    const flags = [];
+    const blHits = matchBlocklistClient([raw], st.threat_blocklist);
+    if (blHits.length) { score = 100; flags.push(`Matched Personal Quarantine Blocklist (${blHits.join(", ")})`); }
+    if (/\.(apk|exe|bat|scr|vbs|ps1|msi)\b/.test(low)) {
+      score += 75;
+      flags.push("Malicious Android .apk / Executable Sideloading Risk");
+      if (/\.(pdf|jpg|jpeg|png|doc|docx)\.(apk|exe|bat|scr|zip)\b/.test(low)) {
+        score += 25;
+        flags.push("Double-Extension Malware Disguise (e.g. .pdf.apk)");
+      }
+    }
+    if (/(\*401\*|\*\*21\*|\*\*61\*|\*\*67\*)/.test(low)) {
+      score += 85;
+      flags.push("Dangerous USSD Call-Forwarding Code (*401*/**21*) — Diverts Calls & OTPs! Dial ##002# to reset.");
+    }
+    const compact = raw.replace(/[\s\-()]/g, "");
+    if (/^(\+92|\+44|\+1|\+855|\+66|\+84|0092|0044)/.test(compact)) {
+      score += 55;
+      flags.push("Foreign / Spoofed Country Prefix Mimicking Local Authority");
+    } else if (/^(140|\+91140)/.test(compact)) {
+      score += 28;
+      flags.push("140 Bulk Telemarketing / Unsolicited Number");
+    }
+    if (/^[A-Z]{2}-[A-Z0-9]{4,8}-([GSTP])$/.test(raw.toUpperCase())) {
+      if (/-(G|S|T)$/.test(raw.toUpperCase())) flags.push("TRAI Verified Gov/Service/Transactional SMS Header");
+      else { score += 25; flags.push("Promotional (-P) SMS Header — Do Not Trust Urgent Claims"); }
+    }
+    if (raw.toLowerCase().startsWith("upi://") || /\b[a-z0-9._-]{2,}@[a-z0-9]{2,}\b/i.test(raw)) {
+      const uRes = inspectUpiClient(raw, bodyObj.context || "", st.threat_blocklist);
+      if (uRes.risk_score > 0) { score += uRes.risk_score; flags.push(...uRes.indicators); }
+    }
+    score = Math.min(100, score);
+    const verdict = score >= 55 ? "Scam" : score >= 22 ? "Verify" : "Likely Safe";
     return {
-      identifier: id,
-      verdict: isScam ? "Scam" : "Likely Safe",
-      risk_score: isScam ? 85 : 5,
-      indicators: isScam ? ["Suspicious Foreign Prefix or .apk Sideloading Trap"] : ["No spoofed prefix or .apk risk detected"],
-      plain_explanation: isScam ? "BLOCK IMMEDIATELY: Do not install .apk files or trust spoofed foreign police calls." : "No obvious spoof flags detected.",
-      hindi_explanation: isScam ? "तुरंत ब्लॉक करें: नकली कॉल या खतरनाक .apk फाइल!" : "कोई बड़ा खतरा नहीं दिखा।",
+      identifier: raw,
+      verdict,
+      risk_score: score,
+      indicators: flags.length ? [...new Set(flags)] : ["No spoofed prefix or .apk risk detected"],
+      plain_explanation: verdict === "Scam" ? "BLOCK IMMEDIATELY: High-risk spoof caller, call-forwarding trap, or malicious .apk file." : verdict === "Verify" ? "VERIFY FIRST before trusting caller or header." : "No obvious spoof flags detected.",
+      hindi_explanation: verdict === "Scam" ? "तुरंत ब्लॉक करें: नकली कॉल या खतरनाक .apk फाइल!" : "कोई बड़ा खतरा नहीं दिखा।",
     };
+  }
+
+  if (method === "POST" && pathname === "/api/scams/inspect-upi") {
+    const raw = String(bodyObj.upi_input || bodyObj.identifier || "").trim();
+    if (!raw) {
+      const err = new Error("UPI URI or UPI ID is required");
+      err.status = 400;
+      throw err;
+    }
+    return inspectUpiClient(raw, bodyObj.context || "", st.threat_blocklist);
+  }
+
+  if (method === "POST" && pathname === "/api/scams/release-hold") {
+    const target = st.scam_scans.find((s) => s.id === Number(bodyObj.id));
+    if (!target) {
+      const err = new Error("Scam scan record not found");
+      err.status = 404;
+      throw err;
+    }
+    const chk = verifyClientPin(st, bodyObj.pin);
+    if (!chk.allowed) {
+      saveState(st, spaceId);
+      const err = new Error(chk.error);
+      err.status = chk.locked ? 429 : 403;
+      throw err;
+    }
+    if (chk.mode === "DURESS_PIN") {
+      const sosId = insertDuressSosClient(st, `Coerced Scam Safe-Hold Override (${target.case_id})`);
+      saveState(st, spaceId);
+      return { ok: true, released: true, masked_safe: true, duress_silent: true, sos_id: sosId };
+    }
+    target.safe_hold_locked = 0;
+    target.case_status = "Guardian Reviewed";
+    saveState(st, spaceId);
+    return { ok: true, released: true, masked_safe: false, duress_silent: false };
+  }
+
+  if (method === "POST" && pathname === "/api/scams/blocklist") {
+    const val = String(bodyObj.indicator_value || "").trim();
+    const norm = normalizeThreatClient(val);
+    const existing = (st.threat_blocklist || []).find((x) => x.normalized_value === norm);
+    if (existing) return existing;
+    const entry = {
+      id: Date.now(),
+      indicator_type: bodyObj.indicator_type || "Threat Indicator",
+      indicator_value: val,
+      normalized_value: norm,
+      reason: bodyObj.reason || "User quarantined threat",
+      added_by: bodyObj.added_by || "Citizen",
+      created_at: nowIso(),
+    };
+    st.threat_blocklist = [entry, ...(st.threat_blocklist || [])];
+    saveState(st, spaceId);
+    return entry;
+  }
+
+  if (method === "POST" && pathname === "/api/scams/blocklist/remove") {
+    const chk = verifyClientPin(st, bodyObj.pin);
+    if (!chk.allowed) {
+      saveState(st, spaceId);
+      const err = new Error(chk.error);
+      err.status = chk.locked ? 429 : 403;
+      throw err;
+    }
+    st.threat_blocklist = (st.threat_blocklist || []).filter((x) => x.id !== Number(bodyObj.id));
+    saveState(st, spaceId);
+    return { ok: true, removed: true };
   }
 
   if (method === "POST" && pathname === "/api/scams/report1930") {
@@ -485,11 +975,30 @@ export function handleStandaloneRequest(path, method = "GET", bodyObj = null, sp
 
   if (method === "POST" && pathname === "/api/sos") {
     const p = st.profile;
-    const loc = bodyObj.latitude ? `${bodyObj.location_label} (${Number(bodyObj.latitude).toFixed(4)},${Number(bodyObj.longitude).toFixed(4)})` : bodyObj.location_label;
+    const sec = st.sos_security || {};
+    const silent = Boolean(bodyObj.silent_mode ?? sec.silent_default);
+    const redact = Boolean(bodyObj.redact_medical ?? sec.redact_medical_sms);
+    const sosRef = `SOS-${Math.random().toString(16).slice(2, 6).toUpperCase()}`;
+    const smsPayload = buildSosSmsClient(
+      p,
+      bodyObj.location_label || p.village_or_city,
+      bodyObj.latitude ?? null,
+      bodyObj.longitude ?? null,
+      redact,
+      sosRef
+    );
     const sos = {
       id: Date.now(),
-      trigger_source: bodyObj.trigger_source || "SOS",
-      sms_payload: `EMERGENCY SOS: ${p.full_name} (${p.age}y, Blood ${p.blood_group}) at ${loc} | Allergies: ${p.allergies.join(", ")}`,
+      sos_ref: sosRef,
+      trigger_source: bodyObj.trigger_source || (silent ? "Silent Covert SOS" : "SOS Countdown"),
+      latitude: bodyObj.latitude ?? null,
+      longitude: bodyObj.longitude ?? null,
+      location_label: bodyObj.location_label || p.village_or_city,
+      sms_payload: smsPayload,
+      verification_hash: clientSealHash(`${sosRef}|${smsPayload}`),
+      silent_mode: silent ? 1 : 0,
+      duress_triggered: 0,
+      redact_medical: redact ? 1 : 0,
       active: 1,
       created_at: nowIso(),
     };
@@ -500,9 +1009,151 @@ export function handleStandaloneRequest(path, method = "GET", bodyObj = null, sp
 
   if (method === "POST" && pathname === "/api/sos/resolve") {
     const s = st.sos_events.find((x) => x.id === Number(bodyObj.id));
-    if (s) s.active = 0;
+    if (!s) {
+      const err = new Error("SOS event not found");
+      err.status = 404;
+      throw err;
+    }
+    const chk = verifyClientPin(st, bodyObj.pin);
+    if (!chk.allowed) {
+      saveState(st, spaceId);
+      const err = new Error(chk.error);
+      err.status = chk.locked ? 429 : 403;
+      throw err;
+    }
+    if (chk.mode === "DURESS_PIN") {
+      s.duress_triggered = 1;
+      s.silent_mode = 1;
+      s.active = 1;
+      saveState(st, spaceId);
+      return { resolved: true, masked_safe: true, duress_silent: true };
+    }
+    s.active = 0;
+    s.resolved_at = nowIso();
+    s.resolution_mode = chk.mode;
     saveState(st, spaceId);
-    return { resolved: true };
+    return { resolved: true, masked_safe: false, duress_silent: false };
+  }
+
+  if (method === "POST" && pathname === "/api/sos/cancel-countdown") {
+    const chk = verifyClientPin(st, bodyObj.pin);
+    if (!chk.allowed) {
+      saveState(st, spaceId);
+      const err = new Error(chk.error);
+      err.status = chk.locked ? 429 : 403;
+      throw err;
+    }
+    if (chk.mode === "DURESS_PIN") {
+      const sosId = insertDuressSosClient(st, "Silent Duress Cancel Trap", bodyObj.latitude ?? null, bodyObj.longitude ?? null);
+      saveState(st, spaceId);
+      return { ok: true, cancelled: true, masked_safe: true, duress_silent: true, sos_id: sosId };
+    }
+    return { ok: true, cancelled: true, masked_safe: false, duress_silent: false };
+  }
+
+  if (method === "POST" && pathname === "/api/sos/security") {
+    const sec = st.sos_security || defaultState().sos_security;
+    if (sec.pin_lock_enabled && sec.safe_pin_hash) {
+      const chk = verifyClientPin(st, bodyObj.current_pin);
+      if (!chk.allowed || chk.mode === "DURESS_PIN") {
+        saveState(st, spaceId);
+        const err = new Error(chk.error || "Current Safe-PIN is incorrect.");
+        err.status = chk.locked ? 429 : 403;
+        throw err;
+      }
+    }
+    const newSafe = String(bodyObj.safe_pin || "").trim();
+    const newDur = String(bodyObj.duress_pin || "").trim();
+    if (newSafe && !/^\d{4,8}$/.test(newSafe)) {
+      const err = new Error("PIN must be 4 to 8 digits (0-9).");
+      err.status = 400;
+      throw err;
+    }
+    if (newDur && !/^\d{4,8}$/.test(newDur)) {
+      const err = new Error("Duress PIN must be 4 to 8 digits (0-9).");
+      err.status = 400;
+      throw err;
+    }
+    if (newSafe && newDur && newSafe === newDur) {
+      const err = new Error("Duress PIN must be different from Safe-PIN.");
+      err.status = 400;
+      throw err;
+    }
+    if (newSafe) {
+      const sSalt = Math.random().toString(16).slice(2, 18);
+      sec.salt = sSalt;
+      sec.safe_pin_hash = hashClientPin(newSafe, sSalt);
+    }
+    if (bodyObj.clear_duress) {
+      sec.duress_pin_hash = "";
+    } else if (newDur) {
+      const dSalt = Math.random().toString(16).slice(2, 18);
+      sec.duress_pin_hash = `${dSalt}:${hashClientPin(newDur, dSalt)}`;
+    }
+    const lockEnabled = bodyObj.pin_lock_enabled !== undefined ? Boolean(bodyObj.pin_lock_enabled) : Boolean(sec.pin_lock_enabled);
+    if (lockEnabled && !sec.safe_pin_hash) {
+      const err = new Error("Set a 4-8 digit Safe-PIN before enabling PIN Lock.");
+      err.status = 400;
+      throw err;
+    }
+    sec.pin_lock_enabled = lockEnabled;
+    sec.silent_default = bodyObj.silent_default !== undefined ? Boolean(bodyObj.silent_default) : Boolean(sec.silent_default);
+    sec.redact_medical_sms = bodyObj.redact_medical_sms !== undefined ? Boolean(bodyObj.redact_medical_sms) : Boolean(sec.redact_medical_sms);
+    st.sos_security = sec;
+    saveState(st, spaceId);
+    return { ok: true, message: "SOS Security Policy updated.", sos_security: publicSosSec(st) };
+  }
+
+  if (method === "POST" && pathname === "/api/sos/checkin-timer") {
+    const dur = Math.max(5, Math.min(86400, Number(bodyObj.duration_seconds || 300)));
+    const now = nowIso();
+    for (const ck of st.safety_checkins || []) {
+      if (ck.status === "ARMED") { ck.status = "REPLACED"; ck.completed_at = now; }
+    }
+    const item = {
+      id: Date.now(),
+      label: String(bodyObj.label || "Safety Check-In Watch").trim(),
+      duration_seconds: dur,
+      expires_at: nowIso(dur / 60),
+      status: "ARMED",
+      sos_event_id: null,
+      created_at: now,
+      completed_at: "",
+    };
+    st.safety_checkins = [item, ...(st.safety_checkins || [])].slice(0, 10);
+    saveState(st, spaceId);
+    return item;
+  }
+
+  if (method === "POST" && pathname === "/api/sos/checkin-confirm") {
+    const target = (st.safety_checkins || []).find((c) => c.id === Number(bodyObj.id));
+    if (!target) {
+      const err = new Error("Check-in timer not found");
+      err.status = 404;
+      throw err;
+    }
+    const chk = verifyClientPin(st, bodyObj.pin);
+    if (!chk.allowed) {
+      saveState(st, spaceId);
+      const err = new Error(chk.error);
+      err.status = chk.locked ? 429 : 403;
+      throw err;
+    }
+    target.status = "COMPLETED";
+    target.completed_at = nowIso();
+    if (chk.mode === "DURESS_PIN") {
+      const sosId = insertDuressSosClient(st, `Duress Check-In (${target.label})`);
+      saveState(st, spaceId);
+      return { ok: true, confirmed: true, masked_safe: true, duress_silent: true, sos_id: sosId };
+    }
+    saveState(st, spaceId);
+    return { ok: true, confirmed: true, masked_safe: false, duress_silent: false };
+  }
+
+  if (method === "POST" && pathname === "/api/sos/checkin-evaluate") {
+    const fired = evaluateExpiredCheckinsClient(st);
+    if (fired.length) saveState(st, spaceId);
+    return { triggered_sos_ids: fired };
   }
 
   if (method === "POST" && pathname === "/api/referrals") {

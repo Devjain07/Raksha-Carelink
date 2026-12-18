@@ -25,6 +25,7 @@ from .engines import (
     decode_sms_token,
     evaluate_recovery_vital,
     inspect_caller_or_apk,
+    inspect_upi_payload,
     parse_discharge_summary,
     recommend_hospital,
 )
@@ -249,6 +250,12 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
             return
         sensitive = path in (
             "/api/sos",
+            "/api/sos/resolve",
+            "/api/sos/cancel-countdown",
+            "/api/sos/security",
+            "/api/sos/checkin-confirm",
+            "/api/scams/release-hold",
+            "/api/scams/blocklist/remove",
             "/api/demo/reset",
             "/api/security/verify-chain",
             "/api/workspaces/create",
@@ -322,6 +329,14 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
                     "recent_audit_logs": bundle["audit_logs"],
                 },
             )
+            return
+
+        if path == "/api/scams/blocklist":
+            self._send_json(HTTPStatus.OK, {"blocklist": db.get_blocklist()})
+            return
+
+        if path == "/api/sos/security":
+            self._send_json(HTTPStatus.OK, db.get_sos_security_public())
             return
 
         if path == "/api/bundle":
@@ -480,6 +495,7 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
                 content or url_hint,
                 url_hint=url_hint,
                 screenshot_preview=str(body.get("screenshot_preview", "")),
+                blocklist=db.get_blocklist(),
             )
             sid, case_id = db.save_scam_scan(res)
             db.log_audit("RAKSHA_CAP", f"CLASSIFY_{res['verdict'].upper().replace(' ', '_')}", case_id, ip, "OK")
@@ -491,8 +507,58 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
             if not identifier:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Phone number, SMS header, UPI handle, or .apk filename is required"})
                 return
-            res = inspect_caller_or_apk(identifier, str(body.get("context", "")))
+            res = inspect_caller_or_apk(identifier, str(body.get("context", "")), blocklist=db.get_blocklist())
             db.log_audit("CALLER_APK_SHIELD", f"SCREEN_{res['verdict'].upper().replace(' ', '_')}", identifier[:40], ip, "OK")
+            self._send_json(HTTPStatus.OK, res)
+            return
+
+        if path == "/api/scams/inspect-upi":
+            raw_upi = str(body.get("upi_input") or body.get("identifier") or "").strip()
+            if not raw_upi:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "UPI URI (upi://pay?...) or UPI ID is required"})
+                return
+            res = inspect_upi_payload(raw_upi, context=str(body.get("context", "")), blocklist=db.get_blocklist())
+            db.log_audit("UPI_GUARD", f"INSPECT_UPI_{res['verdict'].upper().replace(' ', '_')}", (res["vpa"] or raw_upi)[:40], ip, "OK")
+            self._send_json(HTTPStatus.OK, res)
+            return
+
+        if path == "/api/scams/release-hold":
+            sid = body.get("id")
+            if not sid:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "id is required"})
+                return
+            res = db.release_scam_safe_hold(int(sid), pin=str(body.get("pin", "")), client_ip=ip)
+            if not res.get("ok"):
+                self._send_json(int(res.get("status", 403)), {"error": res.get("error", "Denied")})
+                return
+            self._send_json(HTTPStatus.OK, res)
+            return
+
+        if path == "/api/scams/blocklist":
+            val = str(body.get("indicator_value", "")).strip()
+            if not val:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "indicator_value is required"})
+                return
+            item = db.add_blocklist_item(
+                str(body.get("indicator_type", "Threat Indicator")),
+                val,
+                reason=str(body.get("reason", "")),
+                added_by=str(body.get("added_by", "Citizen")),
+            )
+            db.log_audit("THREAT_QUARANTINE", "ADD_BLOCKLIST_ITEM", item["normalized_value"][:40], ip, "BLOCKED")
+            self._send_json(HTTPStatus.CREATED, item)
+            return
+
+        if path == "/api/scams/blocklist/remove":
+            bid = body.get("id")
+            if not bid:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "id is required"})
+                return
+            res = db.remove_blocklist_item(int(bid), pin=str(body.get("pin", "")), client_ip=ip)
+            if not res.get("ok"):
+                self._send_json(int(res.get("status", 403)), {"error": res.get("error", "Denied")})
+                return
+            db.log_audit("THREAT_QUARANTINE", "REMOVE_BLOCKLIST_ITEM", f"block_{bid}", ip, "OK")
             self._send_json(HTTPStatus.OK, res)
             return
 
@@ -513,19 +579,50 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
 
         if path == "/api/sos":
             bundle = db.get_bundle()
+            sos_sec = bundle["sos_security"]
             lat = body.get("latitude")
             lon = body.get("longitude")
+            lat_f = float(lat) if lat is not None and str(lat).strip() != "" else None
+            lon_f = float(lon) if lon is not None and str(lon).strip() != "" else None
+            silent_mode = bool(body.get("silent_mode", sos_sec["silent_default"]))
+            redact_medical = bool(body.get("redact_medical", sos_sec["redact_medical_sms"]))
+            sos_ref = f"SOS-{secrets.token_hex(2).upper()}"
             loc_label = str(body.get("location_label", bundle["profile"]["village_or_city"])).strip()
-            sms_payload = build_sos_sms_payload(bundle["profile"], loc_label, lat, lon)
+            sms_payload = build_sos_sms_payload(
+                bundle["profile"],
+                loc_label,
+                lat_f,
+                lon_f,
+                redact_medical=redact_medical,
+                sos_ref=sos_ref,
+            )
             sos_id = db.create_sos(
-                str(body.get("trigger_source", "SOS Countdown")),
-                float(lat) if lat is not None else None,
-                float(lon) if lon is not None else None,
+                str(body.get("trigger_source", "Silent Covert SOS" if silent_mode else "SOS Countdown")),
+                lat_f,
+                lon_f,
                 loc_label,
                 sms_payload,
+                silent_mode=silent_mode,
+                redact_medical=redact_medical,
+                sos_ref=sos_ref,
             )
-            db.log_audit("CITIZEN_SOS", "TRIGGER_EMERGENCY_SOS", f"sos_{sos_id}", ip, "ACTIVE")
-            self._send_json(HTTPStatus.CREATED, {"id": sos_id, "sms_payload": sms_payload})
+            db.log_audit(
+                "CITIZEN_SOS",
+                "TRIGGER_SILENT_SOS" if silent_mode else "TRIGGER_EMERGENCY_SOS",
+                sos_ref,
+                ip,
+                "ACTIVE",
+            )
+            self._send_json(
+                HTTPStatus.CREATED,
+                {
+                    "id": sos_id,
+                    "sos_ref": sos_ref,
+                    "sms_payload": sms_payload,
+                    "silent_mode": silent_mode,
+                    "redact_medical": redact_medical,
+                },
+            )
             return
 
         if path == "/api/sos/resolve":
@@ -533,10 +630,66 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
             if not sos_id:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "id is required"})
                 return
-            ok = db.resolve_sos(int(sos_id))
-            if ok:
+            res = db.resolve_sos(int(sos_id), pin=str(body.get("pin", "")), client_ip=ip)
+            if not res.get("ok"):
+                self._send_json(int(res.get("status", 403)), {"error": res.get("error", "Unable to resolve SOS")})
+                return
+            if not res.get("duress_silent"):
                 db.log_audit("CAREGIVER", "RESOLVE_SOS", f"sos_{sos_id}", ip, "RESOLVED")
-            self._send_json(HTTPStatus.OK if ok else HTTPStatus.NOT_FOUND, {"resolved": ok})
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "resolved": True,
+                    "masked_safe": bool(res.get("masked_safe")),
+                    "duress_silent": bool(res.get("duress_silent")),
+                },
+            )
+            return
+
+        if path == "/api/sos/cancel-countdown":
+            lat = body.get("latitude")
+            lon = body.get("longitude")
+            lat_f = float(lat) if lat is not None and str(lat).strip() != "" else None
+            lon_f = float(lon) if lon is not None and str(lon).strip() != "" else None
+            res = db.trigger_duress_countdown_cancel(str(body.get("pin", "")), lat=lat_f, lon=lon_f, client_ip=ip)
+            if not res.get("ok"):
+                self._send_json(int(res.get("status", 403)), {"error": res.get("error", "Invalid Safe-PIN")})
+                return
+            self._send_json(HTTPStatus.OK, res)
+            return
+
+        if path == "/api/sos/security":
+            ok, msg, code, sec_pub = db.update_sos_security(body, client_ip=ip)
+            payload: dict[str, Any] = {"ok": ok, "message": msg, "sos_security": sec_pub}
+            if not ok:
+                payload["error"] = msg
+            self._send_json(code, payload)
+            return
+
+        if path == "/api/sos/checkin-timer":
+            try:
+                dur = int(body.get("duration_seconds", 300))
+            except (TypeError, ValueError):
+                dur = 300
+            item = db.create_safety_checkin(str(body.get("label", "Safety Check-In Watch")), dur, client_ip=ip)
+            self._send_json(HTTPStatus.CREATED, item)
+            return
+
+        if path == "/api/sos/checkin-confirm":
+            cid = body.get("id")
+            if not cid:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "id is required"})
+                return
+            res = db.confirm_safety_checkin(int(cid), pin=str(body.get("pin", "")), client_ip=ip)
+            if not res.get("ok"):
+                self._send_json(int(res.get("status", 403)), {"error": res.get("error", "Denied")})
+                return
+            self._send_json(HTTPStatus.OK, res)
+            return
+
+        if path == "/api/sos/checkin-evaluate":
+            triggered = db.evaluate_expired_checkins(client_ip=ip)
+            self._send_json(HTTPStatus.OK, {"triggered_sos_ids": triggered})
             return
 
         if path == "/api/referrals":

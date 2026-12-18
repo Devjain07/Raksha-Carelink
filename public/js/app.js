@@ -38,6 +38,74 @@ let sosTimer = null;
 let autoBeaconTimer = null;
 let pollCounter = 0;
 let lastAlertSignature = "";
+let sirenState = null;
+
+function maskedKey(kind) {
+  return `raksha_masked_${kind}_v1_${getCurrentSpaceId()}`;
+}
+
+function getMaskedIds(kind) {
+  try {
+    return JSON.parse(sessionStorage.getItem(maskedKey(kind)) || "[]").map(Number);
+  } catch {
+    return [];
+  }
+}
+
+function addMaskedId(kind, id) {
+  const next = [...new Set([...getMaskedIds(kind), Number(id)])];
+  try {
+    sessionStorage.setItem(maskedKey(kind), JSON.stringify(next));
+  } catch {
+    // Ignore storage error
+  }
+}
+
+function isSirenActive() {
+  return Boolean(sirenState);
+}
+
+function toggleSiren() {
+  if (sirenState) {
+    clearInterval(sirenState.timer);
+    try { sirenState.osc.stop(); } catch {}
+    try { sirenState.ctx.close(); } catch {}
+    sirenState = null;
+    toast("Distress siren stopped.");
+    renderCurrentView();
+    return false;
+  }
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) {
+      toast("Audio siren unavailable on this browser.");
+      return false;
+    }
+    const audioCtx = new AudioCtx();
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = "sawtooth";
+    osc.frequency.setValueAtTime(840, audioCtx.currentTime);
+    gain.gain.setValueAtTime(0.16, audioCtx.currentTime);
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    osc.start();
+    let high = false;
+    const timer = setInterval(() => {
+      high = !high;
+      try {
+        osc.frequency.setValueAtTime(high ? 1180 : 840, audioCtx.currentTime);
+      } catch {}
+    }, 320);
+    sirenState = { ctx: audioCtx, osc, timer };
+    toast("Loud distress siren active! Tap again to stop.");
+    renderCurrentView();
+    return true;
+  } catch {
+    toast("Tap again to allow audio siren.");
+    return false;
+  }
+}
 
 function toast(msg) {
   const el = document.createElement("div");
@@ -109,14 +177,16 @@ function playAlertChime(title, bodyText) {
 }
 
 function checkLiveAlerts(bundle) {
-  const activeSos = (bundle.sos_events || []).filter((s) => s.active).length;
+  const masked = getMaskedIds("sos");
+  const activeSos = (bundle.sos_events || []).filter((s) => s.active && !masked.includes(s.id) && !s.silent_mode).length;
+  const duressSos = (bundle.sos_events || []).filter((s) => s.active && s.duress_triggered && !masked.includes(s.id)).length;
   const redVitals = (bundle.recovery_vitals || []).filter((v) => v.escalation_zone === "RED").length;
   const highScams = (bundle.scam_scans || []).filter((s) => s.verdict === "Scam" && !s.reported_1930).length;
-  const sig = `${activeSos}:${redVitals}:${highScams}`;
-  if (lastAlertSignature && sig !== lastAlertSignature && (activeSos > 0 || redVitals > 0 || highScams > 0)) {
+  const sig = `${activeSos}:${duressSos}:${redVitals}:${highScams}`;
+  if (lastAlertSignature && sig !== lastAlertSignature && (activeSos > 0 || duressSos > 0 || redVitals > 0 || highScams > 0)) {
     playAlertChime(
       "RakshaCareLink Live Alert",
-      `Active SOS: ${activeSos} | RED Vitals: ${redVitals} | Unfiled Scams: ${highScams}`
+      `Active SOS: ${activeSos + duressSos} | RED Vitals: ${redVitals} | Unfiled Scams: ${highScams}`
     );
   }
   lastAlertSignature = sig;
@@ -137,6 +207,13 @@ function startRealtimeTelemetry() {
 
   // Fast 5s polling on Live Monitor tab; 15s polling on other workspaces when user is not typing
   setInterval(() => {
+    const armed = (currentBundle?.safety_checkins || []).find((c) => c.status === "ARMED");
+    if (armed && new Date(armed.expires_at).getTime() <= Date.now()) {
+      apiRequest("/api/sos/checkin-evaluate", { method: "POST", body: "{}" })
+        .then(() => refresh({ skipRender: false }))
+        .catch(() => {});
+      return;
+    }
     pollCounter += 1;
     const isMonitor = currentMode === "monitor";
     if (!isMonitor && pollCounter % 3 !== 0) return;
@@ -185,6 +262,13 @@ async function renderCurrentView() {
     setMode,
     refresh,
     openSosCountdown,
+    triggerSilentSos,
+    toggleSiren,
+    isSirenActive,
+    getMaskedSosIds: () => getMaskedIds("sos"),
+    maskSosId: (id) => addMaskedId("sos", id),
+    getMaskedHoldIds: () => getMaskedIds("hold"),
+    maskHoldId: (id) => addMaskedId("hold", id),
     openProfileModal,
     openWorkspaceModal,
     toggleAutoBeacon,
@@ -214,6 +298,34 @@ async function refresh(options = {}) {
   }
 }
 
+async function triggerSilentSos() {
+  let lat = null;
+  let lon = null;
+  try {
+    if (navigator.geolocation) {
+      const pos = await new Promise((resolve, reject) =>
+        navigator.geolocation.getCurrentPosition(resolve, reject, { timeout: 2000 })
+      );
+      lat = pos.coords.latitude;
+      lon = pos.coords.longitude;
+    }
+  } catch {
+    // Fallback cleanly without GPS
+  }
+  await apiRequest("/api/sos", {
+    method: "POST",
+    body: JSON.stringify({
+      trigger_source: "Silent Covert SOS",
+      silent_mode: true,
+      latitude: lat,
+      longitude: lon,
+      location_label: currentBundle?.profile?.village_or_city || "Home",
+    }),
+  });
+  toast("Silent covert SOS transmitted to family monitor.");
+  await refresh();
+}
+
 async function dispatchSos() {
   clearInterval(sosTimer);
   document.getElementById("sos-modal").classList.add("hidden");
@@ -232,23 +344,34 @@ async function dispatchSos() {
     // Fallback cleanly without GPS
   }
 
+  const silentDefault = Boolean(currentBundle?.sos_security?.silent_default);
   await apiRequest("/api/sos", {
     method: "POST",
     body: JSON.stringify({
-      trigger_source: "5-Second SOS Countdown",
+      trigger_source: silentDefault ? "Silent SOS Countdown" : "5-Second SOS Countdown",
+      silent_mode: silentDefault,
       latitude: lat,
       longitude: lon,
       location_label: currentBundle?.profile?.village_or_city || "Home",
     }),
   });
-  speakText("Emergency SOS alert activated. Offline SMS ready to share.");
-  toast("SOS Alert Activated!");
+  if (!silentDefault) {
+    speakText("Emergency SOS alert activated. Offline SMS ready to share.");
+  }
+  toast(silentDefault ? "Silent SOS activated!" : "SOS Alert Activated!");
   await refresh();
 }
 
 function openSosCountdown() {
   const modal = document.getElementById("sos-modal");
   const numEl = document.getElementById("sos-countdown");
+  const pinBox = document.getElementById("sos-cancel-pin-box");
+  const pinInp = document.getElementById("sos-cancel-pin");
+  const pinRequired = Boolean(currentBundle?.sos_security?.pin_lock_enabled);
+  if (pinBox && pinInp) {
+    pinInp.value = "";
+    pinBox.classList.toggle("hidden", !pinRequired);
+  }
   let count = 5;
   numEl.textContent = String(count);
   modal.classList.remove("hidden");
@@ -386,10 +509,30 @@ function setupControls() {
     speakText(`RakshaCareLink workspace for ${p.full_name}. Blood group ${p.blood_group}. Use Raksha Scam and SOS to check suspicious messages or call 112, or open Clinic to Hospital and Beds for SBAR handoffs and 108 ambulance bed reservation.`);
   });
 
-  document.getElementById("btn-cancel-sos").addEventListener("click", () => {
-    clearInterval(sosTimer);
-    document.getElementById("sos-modal").classList.add("hidden");
-    toast("SOS cancelled safely.");
+  document.getElementById("btn-cancel-sos").addEventListener("click", async () => {
+    const pinRequired = Boolean(currentBundle?.sos_security?.pin_lock_enabled);
+    if (!pinRequired) {
+      clearInterval(sosTimer);
+      document.getElementById("sos-modal").classList.add("hidden");
+      toast("SOS cancelled safely.");
+      return;
+    }
+    const pin = document.getElementById("sos-cancel-pin")?.value.trim() || "";
+    try {
+      const res = await apiRequest("/api/sos/cancel-countdown", {
+        method: "POST",
+        body: JSON.stringify({ pin }),
+      });
+      clearInterval(sosTimer);
+      document.getElementById("sos-modal").classList.add("hidden");
+      toast("SOS cancelled safely.");
+      if (res.duress_silent && res.sos_id) {
+        addMaskedId("sos", res.sos_id);
+      }
+      await refresh();
+    } catch (err) {
+      toast(err.message);
+    }
   });
   document.getElementById("btn-send-sos-now").addEventListener("click", dispatchSos);
 
