@@ -1677,6 +1677,184 @@ class RakshaCareLinkSecurityAndApiTests(unittest.TestCase):
             srv2.server_close()
             tmp.cleanup()
 
+    def test_remembered_password_and_mandatory_dual_factor_login(self) -> None:
+        import time as _time
+
+        tmp = tempfile.TemporaryDirectory()
+        srv = create_server(
+            host="127.0.0.1",
+            port=0,
+            db_path=Path(tmp.name) / "dualfactor.db",
+            public_dir=PUBLIC_DIR,
+            quarantine_threshold=30,
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            def new_client() -> tuple[urllib.request.OpenerDirector, str]:
+                cj = http.cookiejar.CookieJar()
+                op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+                with op.open(f"http://127.0.0.1:{srv.server_port}/api/security/csrf", timeout=5) as r:
+                    tok = json.loads(r.read().decode("utf-8"))["csrf_token"]
+                return op, tok
+
+            def req_srv(op: urllib.request.OpenerDirector, tok: str, path: str, method: str = "GET", payload: object | None = None) -> tuple[int, dict[str, Any]]:
+                hdrs: dict[str, str] = {}
+                data = None
+                if payload is not None:
+                    data = json.dumps(payload).encode("utf-8")
+                    hdrs["Content-Type"] = "application/json"
+                if method in ("POST", "PATCH"):
+                    hdrs["X-CSRF-Token"] = tok
+                req = urllib.request.Request(f"http://127.0.0.1:{srv.server_port}{path}", data=data, headers=hdrs, method=method)
+                try:
+                    with op.open(req, timeout=5) as resp:
+                        raw = resp.read()
+                        return resp.status, (json.loads(raw.decode("utf-8")) if raw else {})
+                except urllib.error.HTTPError as err:
+                    raw = err.read()
+                    err.close()
+                    return err.code, (json.loads(raw.decode("utf-8")) if raw else {})
+
+            op1, tok1 = new_client()
+            op_stranger, tok_str = new_client()
+
+            # Register WITH remember_password=True, WITHOUT manually calling 2fa/confirm first
+            st_r, reg = req_srv(
+                op1,
+                tok1,
+                "/api/auth/register",
+                "POST",
+                {
+                    "username": "nisha.k",
+                    "password": "NishaPass2026!",
+                    "full_name": "Nisha Kapoor",
+                    "remember_device": True,
+                    "remember_password": True,
+                },
+            )
+            self.assertEqual(st_r, 201)
+            self.assertTrue(reg["remembered_password"])
+            folder = Path(reg["storage_folder"])
+            self.assertNotIn("NishaPass2026!", (folder / "account_meta.json").read_text(encoding="utf-8"))
+            self.assertNotIn("NishaPass2026!", (folder / "profile_details.enc").read_text(encoding="utf-8"))
+
+            # Mandatory 2FA cannot be disabled
+            st_dis, _ = req_srv(
+                op1,
+                tok1,
+                "/api/auth/2fa/disable",
+                "POST",
+                {"password": "NishaPass2026!", "totp_code": "123456"},
+            )
+            self.assertEqual(st_dis, 403)
+
+            # Log out: remembered profile reports has_remembered_password=True with ZERO plaintext secret exposed
+            req_srv(op1, tok1, "/api/auth/logout", "POST", {})
+            _, rmb = req_srv(op1, tok1, "/api/auth/remembered")
+            self.assertTrue(rmb["profiles"][0]["has_remembered_password"])
+            self.assertNotIn("NishaPass2026!", json.dumps(rmb))
+
+            # Even with saved password (or typed password) and NO 2FA setup yet, login MUST enforce 2FA step!
+            st_p1, l_need = req_srv(
+                op1,
+                tok1,
+                "/api/auth/login",
+                "POST",
+                {"username": "nisha.k", "use_saved_password": True},
+            )
+            self.assertEqual(st_p1, 200)
+            self.assertFalse(l_need["authenticated"])
+            self.assertTrue(l_need["requires_2fa"])
+            self.assertTrue(l_need["requires_2fa_activation"])
+            self.assertIn("totp_setup", l_need)
+            secret = l_need["totp_setup"]["secret_manual"]
+
+            # Completing login-2fa activates 2FA AND grants session
+            base_ts = int(_time.time())
+            st_p2, l_done = req_srv(
+                op1,
+                tok1,
+                "/api/auth/login-2fa",
+                "POST",
+                {
+                    "pre_auth_token": l_need["pre_auth_token"],
+                    "totp_code": compute_totp(secret, for_time=base_ts - 30),
+                    "remember_device": True,
+                    "remember_password": True,
+                },
+            )
+            self.assertEqual(st_p2, 200)
+            self.assertTrue(l_done["authenticated"])
+            self.assertTrue(l_done["user"]["totp_enabled"])
+
+            # Subsequent login: saved password + valid 6-digit 2FA works in one step; bad 2FA fails 403!
+            req_srv(op1, tok1, "/api/auth/logout", "POST", {})
+            st_bad_2fa, _ = req_srv(
+                op1,
+                tok1,
+                "/api/auth/login",
+                "POST",
+                {"username": "nisha.k", "use_saved_password": True, "totp_code": "000000"},
+            )
+            self.assertEqual(st_bad_2fa, 403)
+
+            st_one_step, one_step = req_srv(
+                op1,
+                tok1,
+                "/api/auth/login",
+                "POST",
+                {
+                    "username": "nisha.k",
+                    "use_saved_password": True,
+                    "totp_code": compute_totp(secret, for_time=base_ts),
+                },
+            )
+            self.assertEqual(st_one_step, 200)
+            self.assertTrue(one_step["authenticated"])
+
+            # Different browser cannot invoke use_saved_password (401)
+            st_str, _ = req_srv(
+                op_stranger,
+                tok_str,
+                "/api/auth/login",
+                "POST",
+                {"username": "nisha.k", "use_saved_password": True},
+            )
+            self.assertEqual(st_str, 401)
+
+            # Password rotation invalidates saved password claim immediately, and clear_only_password removes flag cleanly
+            st_cpw, _ = req_srv(
+                op1,
+                tok1,
+                "/api/auth/change-password",
+                "POST",
+                {"current_password": "NishaPass2026!", "new_password": "NishaUpdated2026!"},
+            )
+            self.assertEqual(st_cpw, 200)
+            st_stale, _ = req_srv(
+                op1,
+                tok1,
+                "/api/auth/login",
+                "POST",
+                {"username": "nisha.k", "use_saved_password": True},
+            )
+            self.assertEqual(st_stale, 401)
+
+            _, clr_pw = req_srv(
+                op1,
+                tok1,
+                "/api/auth/remembered/forget",
+                "POST",
+                {"username": "nisha.k", "only_password": True},
+            )
+            self.assertEqual(len(clr_pw["profiles"]), 1)
+            self.assertFalse(clr_pw["profiles"][0]["has_remembered_password"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            tmp.cleanup()
+
 
 class VercelServerlessConfigTests(unittest.TestCase):
     def test_vercel_json_and_bare_serverless_handler(self) -> None:

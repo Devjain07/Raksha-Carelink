@@ -706,6 +706,92 @@ class SessionTokenManager:
         except Exception:
             return []
 
+    def seal_trusted_password_claim(
+        self,
+        user_id: int,
+        username: str,
+        token_version: int,
+        pw_fp: str,
+        cipher: VaultCipher,
+        ttl_seconds: int = 30 * 86400,
+    ) -> str:
+        """Create an encrypted trusted-device password verifier bound to live token_version and pw_hash digest."""
+        payload = {
+            "u": int(user_id),
+            "n": str(username).strip().lower(),
+            "v": int(token_version),
+            "p": str(pw_fp)[:32],
+            "e": int(time.time()) + ttl_seconds,
+        }
+        return cipher.encrypt_text(json.dumps(payload, separators=(",", ":")), context="trusted_pw_claim")
+
+    def check_trusted_password_claim(
+        self,
+        claim_token: str,
+        expected_user_id: int,
+        expected_username: str,
+        expected_token_version: int,
+        expected_pw_fp: str,
+        cipher: VaultCipher,
+    ) -> bool:
+        """Verify an encrypted trusted-device password claim matches live password hash and token_version."""
+        raw = cipher.decrypt_text(claim_token, context="trusted_pw_claim")
+        if not raw:
+            return False
+        try:
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                return False
+            if int(data.get("e", 0)) < int(time.time()):
+                return False
+            if int(data.get("u", -1)) != int(expected_user_id):
+                return False
+            if str(data.get("n", "")) != str(expected_username).strip().lower():
+                return False
+            if int(data.get("v", -1)) != int(expected_token_version):
+                return False
+            return hmac.compare_digest(str(data.get("p", "")), str(expected_pw_fp)[:32])
+        except Exception:
+            return False
+
+    def issue_trusted_password_map(self, creds_map: dict[str, str], ttl_seconds: int = 30 * 86400) -> str:
+        """Sign a trusted-device map of {username: encrypted_claim} stored strictly in an HttpOnly cookie."""
+        trimmed: dict[str, str] = {}
+        for k, v in list(creds_map.items())[:6]:
+            clean_k = str(k or "").strip().lower()
+            if clean_k and isinstance(v, str) and v.startswith("v1:"):
+                trimmed[clean_k] = v
+        payload = {"typ": "pw_creds", "exp": int(time.time()) + ttl_seconds, "m": trimmed}
+        b64 = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("ascii").rstrip("=")
+        sig = hmac.new(self._secret, b64.encode("utf-8"), hashlib.sha256).hexdigest()
+        return f"{b64}.{sig}"
+
+    def verify_trusted_password_map(self, token: str) -> dict[str, str]:
+        """Verify and return trusted-device {username: encrypted_claim} map."""
+        if not token or "." not in token:
+            return {}
+        b64, sig = token.split(".", 1)
+        expected = hmac.new(self._secret, b64.encode("utf-8"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected, sig):
+            return {}
+        try:
+            padded = b64 + "=" * (-len(b64) % 4)
+            data = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+            if not isinstance(data, dict) or str(data.get("typ")) != "pw_creds":
+                return {}
+            if int(data.get("exp", 0)) < int(time.time()):
+                return {}
+            raw_map = data.get("m")
+            if not isinstance(raw_map, dict):
+                return {}
+            return {
+                str(k).strip().lower(): str(v)
+                for k, v in raw_map.items()
+                if str(k).strip() and isinstance(v, str) and v.startswith("v1:")
+            }
+        except Exception:
+            return {}
+
     def issue_session(
         self,
         user_id: int,

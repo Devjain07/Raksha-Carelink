@@ -279,6 +279,72 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
         db = self._active_db_or_forbid(body=body, query=query)
         return db if db is not None else self.db
 
+    def _trusted_creds_map(self) -> dict[str, str]:
+        morsel = self._parse_cookies().get("rc_remembered_creds")
+        if not morsel or not morsel.value:
+            return {}
+        return self.sessions.verify_trusted_password_map(morsel.value)
+
+    def _verify_trusted_password_claim(self, username: str) -> bool:
+        clean = str(username or "").strip().lower()
+        creds = self._trusted_creds_map()
+        claim = creds.get(clean)
+        if not claim:
+            return False
+        fp = self.auth.get_account_pw_fingerprint(clean)
+        if fp is None:
+            return False
+        return self.sessions.check_trusted_password_claim(
+            claim,
+            fp["id"],
+            fp["username"],
+            fp["token_version"],
+            fp["pw_fp"],
+            self.vault_cipher,
+        )
+
+    def _remembered_creds_cookie_header(
+        self,
+        username: str | None = None,
+        remember_password: bool = False,
+        forget_username: str | None = None,
+        clear_all: bool = False,
+    ) -> str | None:
+        if clear_all:
+            return f"rc_remembered_creds=; {self._cookie_suffix()}; Max-Age=0"
+        current = self._trusted_creds_map()
+        if forget_username:
+            target = forget_username.strip().lower()
+            current.pop(target, None)
+            if not current:
+                return f"rc_remembered_creds=; {self._cookie_suffix()}; Max-Age=0"
+            tok = self.sessions.issue_trusted_password_map(current)
+            return f"rc_remembered_creds={tok}; {self._cookie_suffix()}; Max-Age=2592000"
+        if username:
+            clean = username.strip().lower()
+            if remember_password:
+                fp = self.auth.get_account_pw_fingerprint(clean)
+                if fp is None:
+                    return None
+                claim = self.sessions.seal_trusted_password_claim(
+                    fp["id"],
+                    fp["username"],
+                    fp["token_version"],
+                    fp["pw_fp"],
+                    self.vault_cipher,
+                )
+                current.pop(clean, None)
+                updated = {clean: claim, **current}
+                tok = self.sessions.issue_trusted_password_map(updated)
+                return f"rc_remembered_creds={tok}; {self._cookie_suffix()}; Max-Age=2592000"
+            if clean in current:
+                current.pop(clean, None)
+                if not current:
+                    return f"rc_remembered_creds=; {self._cookie_suffix()}; Max-Age=0"
+                tok = self.sessions.issue_trusted_password_map(current)
+                return f"rc_remembered_creds={tok}; {self._cookie_suffix()}; Max-Age=2592000"
+        return None
+
     def _remembered_profiles(self) -> list[dict[str, Any]]:
         morsel = self._parse_cookies().get("rc_remembered_users")
         if not morsel or not morsel.value:
@@ -295,6 +361,7 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
                     "display_name": acct["display_name"],
                     "avatar_color": acct["avatar_color"],
                     "totp_enabled": acct["totp_enabled"],
+                    "has_remembered_password": self._verify_trusted_password_claim(acct["username"]),
                     "storage_folder": acct["storage_folder"],
                     "last_login_at": acct["last_login_at"],
                 }
@@ -859,6 +926,7 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
                 return
             user = out["user"]
             remember_dev = bool(body.get("remember_device", True))
+            remember_pw = bool(body.get("remember_password", remember_dev))
             sess_tok = self.sessions.issue_session(user["id"], user["username"], user["space_id"], user["token_version"])
             self.db.log_audit("AUTH_GUARD", "REGISTER_USER_ACCOUNT", user["username"], ip, "CREATED")
             reg_payload: dict[str, Any] = {
@@ -866,6 +934,7 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
                 "user": user,
                 "recovery_code": out["recovery_code"],
                 "storage_folder": out.get("storage_folder", user.get("storage_folder", "")),
+                "remembered_password": remember_pw,
                 "message": msg,
             }
             if out.get("totp_setup"):
@@ -880,58 +949,107 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
             rmb_hdr = self._remembered_cookie_header(user=user, remember=remember_dev)
             if rmb_hdr:
                 cookies_out.append(rmb_hdr)
+            creds_hdr = self._remembered_creds_cookie_header(username=user["username"], remember_password=remember_pw)
+            if creds_hdr:
+                cookies_out.append(creds_hdr)
             self._send_json(code, reg_payload, extra_headers={"Set-Cookie": cookies_out})
             return
 
         if path == "/api/auth/login":
-            ok, msg, code, out = self.auth.login_user(str(body.get("username", "")), str(body.get("password", "")))
+            raw_uname = str(body.get("username", "")).strip().lower()
+            raw_pw = str(body.get("password", ""))
+            use_saved_pw = bool(body.get("use_saved_password", False)) and not raw_pw
+            totp_code = str(body.get("totp_code", "")).strip()
+            remember_dev = bool(body.get("remember_device", True))
+            remember_pw = bool(body.get("remember_password", remember_dev))
+
+            trusted_ok = False
+            if use_saved_pw:
+                trusted_ok = self._verify_trusted_password_claim(raw_uname)
+                if not trusted_ok:
+                    self._send_json(
+                        HTTPStatus.UNAUTHORIZED,
+                        {"error": "Saved password on this device expired or unavailable. Please type your password manually."},
+                    )
+                    return
+
+            ok, msg, code, out = self.auth.login_user(
+                raw_uname,
+                raw_pw,
+                cipher=self.vault_cipher,
+                trusted_pw_verified=trusted_ok,
+            )
             if not ok:
                 self.limiter.record_threat_strike(ip)
-                self.db.log_audit("AUTH_GUARD", "LOGIN_FAILED", str(body.get("username", ""))[:32], ip, f"{code}_DENIED")
+                self.db.log_audit("AUTH_GUARD", "LOGIN_FAILED", raw_uname[:32], ip, f"{code}_DENIED")
                 self._send_json(code, {"error": msg})
                 return
             user = out["user"]
-            remember_dev = bool(body.get("remember_device", True))
-            if out.get("requires_2fa"):
-                pre_tok = self.sessions.issue_session(
-                    user["id"],
-                    user["username"],
-                    user["space_id"],
-                    user["token_version"],
-                    ttl_seconds=300,
-                    purpose="pre_2fa",
-                )
-                self.db.log_audit("AUTH_GUARD", "LOGIN_2FA_CHALLENGE", user["username"], ip, "PENDING_TOTP")
+
+            # Enforce BOTH Password + 2FA: if 6-digit Microsoft Authenticator code was provided with login, verify in one flow
+            if totp_code:
+                ok2, msg2, code2, out2 = self.auth.verify_user_totp(int(user["id"]), totp_code, self.vault_cipher)
+                if not ok2:
+                    self.limiter.record_threat_strike(ip)
+                    self.db.log_audit("AUTH_2FA", "LOGIN_2FA_FAILED", user["username"], ip, f"{code2}_DENIED")
+                    self._send_json(code2, {"error": msg2, "requires_2fa": True})
+                    return
+                user = out2["user"]
+                user_db = get_database_for_space(user["space_id"], self.db)
+                self.auth.sync_permanent_profile_folder(user["username"], user_db=user_db, cipher=self.vault_cipher)
+                sess_tok = self.sessions.issue_session(user["id"], user["username"], user["space_id"], user["token_version"])
+                self.db.log_audit("AUTH_2FA", "LOGIN_PW_AND_2FA_VERIFIED", user["username"], ip, "OK")
+                cookies_out = [f"rc_auth_session={sess_tok}; {self._cookie_suffix()}; Max-Age=86400"]
+                rmb_hdr = self._remembered_cookie_header(user=user, remember=remember_dev)
+                if rmb_hdr:
+                    cookies_out.append(rmb_hdr)
+                creds_hdr = self._remembered_creds_cookie_header(username=user["username"], remember_password=remember_pw)
+                if creds_hdr:
+                    cookies_out.append(creds_hdr)
                 self._send_json(
                     HTTPStatus.OK,
-                    {
-                        "authenticated": False,
-                        "requires_2fa": True,
-                        "pre_auth_token": pre_tok,
-                        "username": user["username"],
-                        "message": msg,
-                    },
+                    {"authenticated": True, "user": user, "message": "Signed in (Password + Microsoft Authenticator 2FA verified)!"},
+                    extra_headers={"Set-Cookie": cookies_out},
                 )
                 return
-            user_db = get_database_for_space(user["space_id"], self.db)
-            self.auth.sync_permanent_profile_folder(user["username"], user_db=user_db, cipher=self.vault_cipher)
-            sess_tok = self.sessions.issue_session(user["id"], user["username"], user["space_id"], user["token_version"])
-            self.db.log_audit("AUTH_GUARD", "LOGIN_SUCCESS", user["username"], ip, "OK")
-            cookies_out = [f"rc_auth_session={sess_tok}; {self._cookie_suffix()}; Max-Age=86400"]
-            rmb_hdr = self._remembered_cookie_header(user=user, remember=remember_dev)
-            if rmb_hdr:
-                cookies_out.append(rmb_hdr)
-            self._send_json(code, {"authenticated": True, "user": user, "message": msg}, extra_headers={"Set-Cookie": cookies_out})
+
+            pre_tok = self.sessions.issue_session(
+                user["id"],
+                user["username"],
+                user["space_id"],
+                user["token_version"],
+                ttl_seconds=300,
+                purpose="pre_2fa",
+            )
+            self.db.log_audit("AUTH_GUARD", "LOGIN_2FA_CHALLENGE", user["username"], ip, "PENDING_TOTP")
+            step1_payload: dict[str, Any] = {
+                "authenticated": False,
+                "requires_2fa": True,
+                "requires_2fa_activation": bool(out.get("requires_2fa_activation")),
+                "factor1_saved_password": trusted_ok,
+                "pre_auth_token": pre_tok,
+                "username": user["username"],
+                "message": msg,
+            }
+            if out.get("totp_setup"):
+                setup = out["totp_setup"]
+                step1_payload["totp_setup"] = {
+                    "otpauth_uri": setup["otpauth_uri"],
+                    "secret_manual": setup["secret_manual"],
+                    "qr_svg": generate_qr_svg(setup["otpauth_uri"], module_px=5, quiet_zone=3),
+                }
+            self._send_json(HTTPStatus.OK, step1_payload)
             return
 
         if path == "/api/auth/login-2fa":
             pre_tok = str(body.get("pre_auth_token", "")).strip()
             totp_code = str(body.get("totp_code", "")).strip()
             remember_dev = bool(body.get("remember_device", True))
+            remember_pw = bool(body.get("remember_password", remember_dev))
             pre = self.sessions.verify_session(pre_tok, expected_purpose="pre_2fa")
             if not pre:
                 self.limiter.record_threat_strike(ip)
-                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "2FA login session expired. Enter username and password again."})
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "2FA login session expired. Enter password and 2FA code again."})
                 return
             ok, msg, code, out = self.auth.verify_user_totp(int(pre["uid"]), totp_code, self.vault_cipher)
             if not ok:
@@ -948,25 +1066,41 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
             rmb_hdr = self._remembered_cookie_header(user=user, remember=remember_dev)
             if rmb_hdr:
                 cookies_out.append(rmb_hdr)
+            creds_hdr = self._remembered_creds_cookie_header(username=user["username"], remember_password=remember_pw)
+            if creds_hdr:
+                cookies_out.append(creds_hdr)
             self._send_json(
                 HTTPStatus.OK,
-                {"authenticated": True, "user": user, "message": "Signed in with Microsoft Authenticator 2FA!"},
+                {"authenticated": True, "user": user, "message": "Signed in with Password + Microsoft Authenticator 2FA!"},
                 extra_headers={"Set-Cookie": cookies_out},
             )
             return
 
         if path == "/api/auth/remembered/forget":
             clear_all = bool(body.get("all", False))
+            only_pw = bool(body.get("only_password", False))
             uname = str(body.get("username", "")).strip().lower()
-            hdr = self._remembered_cookie_header(forget_username=None if clear_all else uname, clear_all=clear_all)
-            if clear_all:
-                remaining: list[dict[str, Any]] = []
+            cookies_out: list[str] = []
+            if only_pw and uname:
+                c_hdr = self._remembered_creds_cookie_header(forget_username=uname)
+                if c_hdr:
+                    cookies_out.append(c_hdr)
+                remaining = [
+                    {**p, "has_remembered_password": False} if p["username"] == uname else p
+                    for p in self._remembered_profiles()
+                ]
             else:
-                remaining = [p for p in self._remembered_profiles() if p["username"] != uname]
+                u_hdr = self._remembered_cookie_header(forget_username=None if clear_all else uname, clear_all=clear_all)
+                c_hdr = self._remembered_creds_cookie_header(forget_username=None if clear_all else uname, clear_all=clear_all)
+                if u_hdr:
+                    cookies_out.append(u_hdr)
+                if c_hdr:
+                    cookies_out.append(c_hdr)
+                remaining = [] if clear_all else [p for p in self._remembered_profiles() if p["username"] != uname]
             self._send_json(
                 HTTPStatus.OK,
                 {"profiles": remaining},
-                extra_headers={"Set-Cookie": hdr} if hdr else None,
+                extra_headers={"Set-Cookie": cookies_out} if cookies_out else None,
             )
             return
 

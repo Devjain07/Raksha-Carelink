@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -197,6 +198,22 @@ class AuthRegistry:
             row = conn.execute("SELECT * FROM user_accounts WHERE username = ?", (clean,)).fetchone()
             return self._public_user(row) if row else None
 
+    def get_account_pw_fingerprint(self, username: str) -> dict[str, Any] | None:
+        """Internal backend helper returning password-hash digest fingerprint for trusted-device cookie validation."""
+        clean = str(username or "").strip().lower()
+        if not USERNAME_RE.fullmatch(clean):
+            return None
+        with self.connect() as conn:
+            row = conn.execute("SELECT id, username, pw_hash, token_version FROM user_accounts WHERE username = ?", (clean,)).fetchone()
+            if row is None:
+                return None
+            return {
+                "id": int(row["id"]),
+                "username": str(row["username"]),
+                "token_version": int(row["token_version"]),
+                "pw_fp": hashlib.sha256(str(row["pw_hash"]).encode("utf-8")).hexdigest()[:32],
+            }
+
     def sync_permanent_profile_folder(
         self,
         username: str,
@@ -346,10 +363,16 @@ class AuthRegistry:
             payload,
         )
 
-    def login_user(self, username: str, password: str) -> tuple[bool, str, int, dict[str, Any]]:
+    def login_user(
+        self,
+        username: str,
+        password: str = "",
+        cipher: VaultCipher | None = None,
+        trusted_pw_verified: bool = False,
+    ) -> tuple[bool, str, int, dict[str, Any]]:
         clean_user = str(username or "").strip().lower()
         pw = str(password or "")
-        if not clean_user or not pw:
+        if not clean_user or (not pw and not trusted_pw_verified):
             return False, "Username and password are required.", 400, {}
 
         with self.connect(sync_cloud=True) as conn:
@@ -366,7 +389,7 @@ class AuthRegistry:
                 except ValueError:
                     pass
 
-            if not verify_password(pw, row["pw_salt"], row["pw_hash"]):
+            if not trusted_pw_verified and not verify_password(pw, row["pw_salt"], row["pw_hash"]):
                 fails = int(row["failed_logins"] or 0) + 1
                 new_lock = (now_dt + timedelta(minutes=5)).replace(microsecond=0).isoformat() if fails >= 5 else ""
                 conn.execute(
@@ -380,24 +403,42 @@ class AuthRegistry:
                 )
                 return False, msg, 429 if fails >= 5 else 401, {}
 
-            now_iso = utc_now_iso()
+            conn.execute(
+                "UPDATE user_accounts SET failed_logins = 0, locked_until = '' WHERE id = ?",
+                (row["id"],),
+            )
+
+            # Enforce BOTH Password and Microsoft Authenticator 2FA on every Private Profile login
             if int(row["totp_enabled"] or 0) == 1 and str(row["totp_secret_enc"] or ""):
-                conn.execute(
-                    "UPDATE user_accounts SET failed_logins = 0, locked_until = '' WHERE id = ?",
-                    (row["id"],),
-                )
                 return (
                     True,
-                    "Password verified. Enter the 6-digit Microsoft Authenticator code to finish sign-in.",
+                    "Password verified. Enter the 6-digit Microsoft Authenticator code (both password & 2FA are required).",
                     200,
-                    {"user": self._public_user(row), "requires_2fa": True},
+                    {"user": self._public_user(row), "requires_2fa": True, "requires_2fa_activation": False},
                 )
-            conn.execute(
-                "UPDATE user_accounts SET failed_logins = 0, locked_until = '', last_login_at = ? WHERE id = ?",
-                (now_iso, row["id"]),
+
+            out_payload: dict[str, Any] = {
+                "user": self._public_user(row),
+                "requires_2fa": True,
+                "requires_2fa_activation": True,
+            }
+            if cipher is not None:
+                pending_enc = str(row["totp_pending_enc"] or "")
+                secret = cipher.decrypt_text(pending_enc, context=f"totp:{int(row['id'])}") if pending_enc else None
+                if not secret:
+                    secret = generate_totp_secret()
+                    enc_pending = cipher.encrypt_text(secret, context=f"totp:{int(row['id'])}")
+                    conn.execute("UPDATE user_accounts SET totp_pending_enc = ? WHERE id = ?", (enc_pending, row["id"]))
+                out_payload["totp_setup"] = {
+                    "otpauth_uri": build_otpauth_uri(str(row["username"]), secret, issuer="RakshaCareLink"),
+                    "secret_manual": secret,
+                }
+            return (
+                True,
+                "Password verified! Scan/open Microsoft Authenticator and enter your 6-digit code to finish sign-in.",
+                200,
+                out_payload,
             )
-            updated = conn.execute("SELECT * FROM user_accounts WHERE id = ?", (row["id"],)).fetchone()
-            return True, "Signed in to private profile.", 200, {"user": self._public_user(updated), "requires_2fa": False}
 
     def recover_password(self, username: str, recovery_code: str, new_password: str) -> tuple[bool, str, int, dict[str, Any]]:
         clean_user = str(username or "").strip().lower()
@@ -482,8 +523,10 @@ class AuthRegistry:
             return True, "Microsoft Authenticator Two-Factor Authentication is now ACTIVE!", 200, {"user": self._public_user(updated)}
 
     def _verify_totp_conn(self, conn: sqlite3.Connection, row: sqlite3.Row, code: str, cipher: VaultCipher) -> tuple[bool, str, int]:
-        if int(row["totp_enabled"] or 0) != 1 or not str(row["totp_secret_enc"] or ""):
-            return False, "Microsoft Authenticator 2FA is not enabled on this account.", 403
+        is_active = int(row["totp_enabled"] or 0) == 1 and bool(str(row["totp_secret_enc"] or ""))
+        pending_enc = str(row["totp_pending_enc"] or "")
+        if not is_active and not pending_enc:
+            return False, "Microsoft Authenticator 2FA setup is missing for this account.", 403
         now_dt = datetime.now(timezone.utc)
         locked_until = str(row["totp_locked_until"] or "")
         if locked_until:
@@ -492,10 +535,11 @@ class AuthRegistry:
                     return False, "2FA temporarily locked due to repeated invalid codes. Try again in 5 minutes.", 429
             except ValueError:
                 pass
-        secret = cipher.decrypt_text(str(row["totp_secret_enc"]), context=f"totp:{int(row['id'])}")
+        enc_source = str(row["totp_secret_enc"]) if is_active else pending_enc
+        secret = cipher.decrypt_text(enc_source, context=f"totp:{int(row['id'])}")
         if not secret:
             return False, "2FA secret verification error. Reconfigure authenticator.", 500
-        last_step = int(row["totp_last_step"]) if row["totp_last_step"] is not None else -1
+        last_step = int(row["totp_last_step"]) if (is_active and row["totp_last_step"] is not None) else -1
         ok, matched_step = verify_totp_code(secret, code, last_used_step=last_step if last_step >= 0 else None)
         if not ok:
             fails = int(row["totp_failed_attempts"] or 0) + 1
@@ -510,10 +554,22 @@ class AuthRegistry:
                 else f"Invalid or already-used Microsoft Authenticator code ({fails}/5 attempts)."
             )
             return False, msg, 429 if fails >= 5 else 403
-        conn.execute(
-            "UPDATE user_accounts SET totp_failed_attempts = 0, totp_locked_until = '', totp_last_step = ?, last_login_at = ? WHERE id = ?",
-            (int(matched_step), utc_now_iso(), row["id"]),
-        )
+        if is_active:
+            conn.execute(
+                "UPDATE user_accounts SET totp_failed_attempts = 0, totp_locked_until = '', totp_last_step = ?, last_login_at = ? WHERE id = ?",
+                (int(matched_step), utc_now_iso(), row["id"]),
+            )
+        else:
+            active_enc = cipher.encrypt_text(secret, context=f"totp:{int(row['id'])}")
+            conn.execute(
+                """
+                UPDATE user_accounts
+                SET totp_enabled = 1, totp_secret_enc = ?, totp_pending_enc = '',
+                    totp_last_step = ?, totp_failed_attempts = 0, totp_locked_until = '', last_login_at = ?
+                WHERE id = ?
+                """,
+                (active_enc, int(matched_step), utc_now_iso(), row["id"]),
+            )
         return True, "2FA verified.", 200
 
     def verify_user_totp(self, user_id: int, code: str, cipher: VaultCipher) -> tuple[bool, str, int, dict[str, Any]]:
@@ -549,18 +605,9 @@ class AuthRegistry:
             return True, "Password and Microsoft Authenticator 2FA verified.", 200, {"user": self._public_user(updated)}
 
     def disable_totp(self, user_id: int, password: str, code: str, cipher: VaultCipher) -> tuple[bool, str, int, dict[str, Any]]:
-        ok, msg, status, _ = self.verify_password_and_totp(user_id, password, code, cipher)
-        if not ok:
-            return False, msg, status, {}
-        with self.connect(sync_cloud=True) as conn:
-            conn.execute(
-                """
-                UPDATE user_accounts
-                SET totp_enabled = 0, totp_secret_enc = '', totp_pending_enc = '',
-                    totp_last_step = -1, totp_failed_attempts = 0, totp_locked_until = ''
-                WHERE id = ?
-                """,
-                (int(user_id),),
-            )
-            updated = conn.execute("SELECT * FROM user_accounts WHERE id = ?", (int(user_id),)).fetchone()
-            return True, "Two-Factor Authentication disabled.", 200, {"user": self._public_user(updated)}
+        return (
+            False,
+            "Two-Factor Authentication is mandatory for Private Profiles (both password and Microsoft Authenticator are required). Use 'Generate / Refresh Authenticator QR' to switch devices.",
+            403,
+            {},
+        )

@@ -169,10 +169,10 @@
           <button id="btn-auth-tab-recover" class="auth-tab-btn" type="button" role="tab" aria-selected="false">Recover Password</button>
         </div>
 
-        <div id="auth-pane-login" class="card" style="margin:0;padding:1.05rem;">
+        <form id="auth-pane-login" class="card" style="margin:0;padding:1.05rem;" autocomplete="on">
           <div id="auth-saved-wrap" class="hidden" style="margin-bottom:0.9rem;">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;margin-bottom:0.45rem;flex-wrap:wrap;">
-              <strong style="font-size:0.88rem;color:var(--primary);">Saved Profiles on This Device — Click to Enter Password Only</strong>
+              <strong style="font-size:0.88rem;color:var(--primary);">Saved Profiles on This Device — Click to Unlock With Password + 2FA</strong>
               <button id="btn-auth-use-another" class="btn btn-outline" style="padding:0.24rem 0.65rem;font-size:0.78rem;min-height:30px;" type="button">Use Another Account</button>
             </div>
             <div id="auth-saved-list" class="auth-saved-grid"></div>
@@ -188,38 +188,53 @@
           </div>
 
           <div class="alert-banner ok" style="margin:0 0 0.65rem;padding:0.5rem 0.65rem;font-size:0.8rem;">
-            <strong>Anti-Impersonation 2FA:</strong> When Microsoft Authenticator 2FA is active, nobody can sign in to your profile without your 6-digit Authenticator code — even if they learn your password.
+            <strong>Mandatory Dual-Factor Login:</strong> BOTH <strong>Password (Factor 1)</strong> AND <strong>Microsoft Authenticator 2FA Code (Factor 2)</strong> are required for every Private Profile login.
+          </div>
+
+          <div id="auth-saved-pw-pill" class="alert-banner ok hidden" style="margin:0 0 0.65rem;padding:0.55rem 0.75rem;display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;">
+            <span style="font-size:0.83rem;"><strong>Factor 1 • Saved Password Ready ✓</strong> (enter 2FA code below)</span>
+            <div class="form-inline" style="gap:0.35rem;">
+              <button id="btn-auth-type-pw" class="btn btn-outline" style="padding:0.22rem 0.55rem;font-size:0.75rem;min-height:28px;" type="button">Type Password</button>
+              <button id="btn-auth-clear-saved-pw" class="btn btn-outline" style="padding:0.22rem 0.55rem;font-size:0.75rem;min-height:28px;" type="button">Clear Saved Pw</button>
+            </div>
           </div>
 
           <div class="form-row">
             <div id="auth-login-user-row">
-              <input id="auth-login-user" class="input" autocomplete="username" placeholder="Username (e.g. ananya.verma)" />
+              <input id="auth-login-user" name="username" class="input" autocomplete="username" placeholder="Username (e.g. ananya.verma)" />
             </div>
-            <input id="auth-login-pass" class="input" type="password" autocomplete="current-password" placeholder="Enter Your Password to Unlock" />
+            <div id="auth-login-pass-row">
+              <input id="auth-login-pass" name="password" class="input" type="password" autocomplete="current-password" placeholder="Factor 1: Enter Password" />
+            </div>
+          </div>
+
+          <div id="auth-2fa-login-step" style="margin-top:0.55rem;padding:0.75rem;border:1px solid var(--primary);border-radius:12px;background:var(--surface-alt);">
+            <div style="font-weight:800;font-size:0.86rem;color:var(--primary);margin-bottom:0.35rem;">Factor 2: Microsoft Authenticator 2FA Code (Required)</div>
+            <div id="auth-2fa-login-qr-wrap" class="hidden" style="margin-bottom:0.55rem;">
+              <div class="muted" style="font-size:0.8rem;margin-bottom:0.35rem;">Finish activating 2FA by scanning this QR in <strong>Microsoft Authenticator</strong>, then enter the 6-digit code below:</div>
+              <div id="auth-2fa-login-qr-box" class="qr-frame" style="min-height:140px;"></div>
+              <div class="muted" style="font-size:0.76rem;margin-top:0.3rem;">Manual Key: <code id="auth-2fa-login-secret-txt"></code></div>
+            </div>
+            <input id="auth-login-totp" class="input" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="6-digit Microsoft Authenticator code (leave blank to prompt after password)" />
+            <button id="btn-auth-login-2fa" class="btn btn-teal hidden" style="width:100%;margin-top:0.45rem;" type="button">Complete 2FA &amp; Sign In</button>
           </div>
 
           <label class="auth-remember-check">
             <input id="auth-login-remember" type="checkbox" checked />
-            <span>Remember my profile on this device (next time only password needed)</span>
+            <span>Remember username &amp; password on this device (6-digit 2FA still required every login)</span>
           </label>
 
-          <button id="btn-auth-login" class="btn btn-primary" style="width:100%;" type="button">Unlock My Private Profile</button>
+          <button id="btn-auth-login" class="btn btn-primary" style="width:100%;" type="submit">Verify Password &amp; 2FA &rarr; Unlock Profile</button>
+        </form>
 
-          <div id="auth-2fa-login-step" class="hidden" style="margin-top:0.75rem;padding:0.75rem;border:1px solid var(--primary);border-radius:12px;background:var(--surface-alt);">
-            <div style="font-weight:800;font-size:0.86rem;color:var(--primary);margin-bottom:0.35rem;">Microsoft Authenticator 2FA Required</div>
-            <input id="auth-login-totp" class="input" inputmode="numeric" maxlength="6" placeholder="6-digit Authenticator code" style="margin-bottom:0.45rem;" />
-            <button id="btn-auth-login-2fa" class="btn btn-teal" style="width:100%;" type="button">Verify 2FA &amp; Sign In</button>
-          </div>
-        </div>
-
-        <div id="auth-pane-register" class="card hidden" style="margin:0;padding:1.05rem;">
+        <form id="auth-pane-register" class="card hidden" style="margin:0;padding:1.05rem;" autocomplete="on">
           <h3 class="card-title" style="margin-bottom:0.55rem;">Create New Private Profile (Saved to Permanent Folder)</h3>
           <div class="grid-2" style="gap:0.55rem;">
-            <input id="auth-reg-user" class="input" autocomplete="username" placeholder="Choose Username (3-30 chars, a-z, 0-9)" />
+            <input id="auth-reg-user" name="username" class="input" autocomplete="username" placeholder="Choose Username (3-30 chars, a-z, 0-9)" />
             <input id="auth-reg-name" class="input" placeholder="Your Full Name (e.g. Meera Sharma)" />
           </div>
           <div class="form-row" style="gap:0.5rem;margin-top:0.55rem;">
-            <input id="auth-reg-pass" class="input" type="password" autocomplete="new-password" placeholder="Strong Password (8+ chars, letter + digit)" />
+            <input id="auth-reg-pass" name="password" class="input" type="password" autocomplete="new-password" placeholder="Strong Password (8+ chars, letter + digit)" />
             <div id="auth-pw-meter" class="muted" style="font-size:0.78rem;font-weight:700;">Strength: Enter 8+ chars with letters &amp; numbers</div>
             <div class="grid-2" style="gap:0.5rem;">
               <input id="auth-reg-age" class="input" type="number" placeholder="Age (e.g. 42)" />
@@ -232,14 +247,14 @@
           </div>
           <label class="auth-remember-check">
             <input id="auth-reg-remember" type="checkbox" checked />
-            <span>Save username &amp; profile in permanent folder + quick login tile on this device</span>
+            <span>Remember username &amp; password on this device (plus permanent folder + 2FA protection)</span>
           </label>
-          <button id="btn-auth-register" class="btn btn-teal" style="width:100%;" type="button">Create Isolated Private Profile</button>
-        </div>
+          <button id="btn-auth-register" class="btn btn-teal" style="width:100%;" type="submit">Create Isolated Private Profile</button>
+        </form>
 
         <div id="auth-pane-recover" class="card hidden" style="margin:0;padding:1.05rem;">
           <h3 class="card-title" style="margin-bottom:0.5rem;">Recover Password Safely With One-Time Backup Code</h3>
-          <p class="muted" style="margin:0 0 0.6rem;font-size:0.86rem;">Resetting your password invalidates old session tokens while preserving your Permanent Profile Folder, medical records, and Microsoft Authenticator 2FA lock.</p>
+          <p class="muted" style="margin:0 0 0.6rem;font-size:0.86rem;">Resetting your password invalidates old session tokens and remembered passwords while preserving your Permanent Profile Folder, medical records, and Microsoft Authenticator 2FA lock.</p>
           <div class="form-row" style="gap:0.5rem;">
             <input id="auth-rec-user" class="input" placeholder="Username" />
             <input id="auth-rec-code" class="input" placeholder="Recovery Code (RCV-XXXX-XXXX)" />
@@ -259,11 +274,12 @@
           <div>
             <strong style="font-size:0.9rem;color:var(--primary);">Permanent Profile Storage Folder Active</strong>
             <div class="muted" style="font-size:0.82rem;margin-top:0.15rem;">Folder: <code id="auth-perm-folder-path">data/permanent_profiles/</code></div>
-            <div class="muted" style="font-size:0.8rem;margin-top:0.15rem;">Username &amp; encrypted profile details auto-sync permanently so next time only your password (and 2FA code if enabled) is needed.</div>
+            <div class="muted" style="font-size:0.8rem;margin-top:0.15rem;">Username &amp; encrypted profile details persist permanently; if remembered on this device, only your Microsoft Authenticator 2FA code is needed alongside your saved password token.</div>
           </div>
           <div class="form-inline" style="gap:0.45rem;flex-wrap:wrap;margin-top:0.45rem;">
             <button id="btn-auth-save-pc-folder" class="btn btn-teal" style="padding:0.4rem 0.8rem;font-size:0.82rem;min-height:36px;" type="button">Save Encrypted Copy to PC Folder</button>
-            <button id="btn-auth-forget-device" class="btn btn-outline" style="padding:0.4rem 0.8rem;font-size:0.82rem;min-height:36px;" type="button">Forget Quick-Login From This Browser</button>
+            <button id="btn-auth-clear-pw-device" class="btn btn-outline" style="padding:0.4rem 0.8rem;font-size:0.82rem;min-height:36px;" type="button">Clear Saved Password</button>
+            <button id="btn-auth-forget-device" class="btn btn-outline" style="padding:0.4rem 0.8rem;font-size:0.82rem;min-height:36px;" type="button">Forget Profile From Device</button>
           </div>
         </div>
 
@@ -273,10 +289,10 @@
         </div>
 
         <div class="card" style="margin:0.75rem 0;padding:1rem;background:var(--surface-alt);">
-          <h4 style="margin:0 0 0.5rem;">Microsoft Authenticator Two-Factor Authentication (2FA)</h4>
+          <h4 style="margin:0 0 0.5rem;">Microsoft Authenticator Two-Factor Authentication (Mandatory)</h4>
           <div id="auth-2fa-status-line" class="muted" style="margin-bottom:0.55rem;">Status: Checking...</div>
           <div id="auth-2fa-mandatory-banner" class="alert-banner warn hidden" style="margin-bottom:0.65rem;font-size:0.84rem;">
-            <strong>Lock Your Profile With Microsoft Authenticator 2FA:</strong> Open <strong>Microsoft Authenticator</strong> &rarr; tap <strong>+</strong> &rarr; <em>Other account</em> &rarr; scan the QR below, then enter your 6-digit code so nobody else can log into your profile.
+            <strong>Activate Microsoft Authenticator 2FA:</strong> Open <strong>Microsoft Authenticator</strong> &rarr; tap <strong>+</strong> &rarr; <em>Other account</em> &rarr; scan the QR below, then enter your 6-digit code. Both Password &amp; 2FA are required for future logins.
           </div>
           <div id="auth-2fa-setup-controls" class="form-row" style="gap:0.45rem;">
             <div id="auth-2fa-qr-panel" class="hidden" style="margin-bottom:0.5rem;padding:0.75rem;border:1px solid var(--teal);border-radius:12px;background:var(--surface);">
@@ -291,16 +307,12 @@
               </div>
             </div>
             <div class="form-inline" style="gap:0.45rem;flex-wrap:wrap;">
-              <input id="auth-2fa-pw" class="input" type="password" placeholder="Current password to generate / refresh 2FA QR" style="flex:1;min-width:210px;" />
-              <button id="btn-auth-2fa-setup" class="btn btn-teal" type="button">Generate / Refresh Authenticator QR</button>
+              <input id="auth-2fa-pw" class="input" type="password" placeholder="Current password to generate / re-link Authenticator QR" style="flex:1;min-width:210px;" />
+              <button id="btn-auth-2fa-setup" class="btn btn-teal" type="button">Generate / Re-Link Authenticator QR</button>
             </div>
           </div>
-          <div id="auth-2fa-disable-controls" class="hidden form-row" style="gap:0.45rem;">
-            <div class="grid-2" style="gap:0.45rem;">
-              <input id="auth-2fa-dis-pw" class="input" type="password" placeholder="Current Password" />
-              <input id="auth-2fa-dis-code" class="input" inputmode="numeric" maxlength="6" placeholder="6-digit Authenticator Code" />
-            </div>
-            <button id="btn-auth-2fa-disable" class="btn btn-outline" type="button">Disable 2FA</button>
+          <div id="auth-2fa-disable-controls" class="hidden muted" style="font-size:0.82rem;margin-top:0.45rem;">
+            Dual-factor login (Password + Microsoft Authenticator) stays locked on for all Private Profiles. Use <strong>Re-Link Authenticator QR</strong> above if moving to a new phone.
           </div>
         </div>
 

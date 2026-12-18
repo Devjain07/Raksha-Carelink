@@ -353,13 +353,16 @@ async function renderCurrentView() {
   else await renderEmergencyView(root, currentBundle, ctx);
 }
 
-function upsertRememberedProfile(user) {
+function upsertRememberedProfile(user, hasRememberedPassword = null) {
   if (!user?.username) return;
+  const uname = String(user.username).toLowerCase();
+  const prev = rememberedProfiles.find((p) => p.username === uname);
   const entry = {
-    username: String(user.username).toLowerCase(),
+    username: uname,
     display_name: user.display_name || user.username,
     avatar_color: user.avatar_color || "#163b84",
     totp_enabled: Boolean(user.totp_enabled),
+    has_remembered_password: hasRememberedPassword !== null ? Boolean(hasRememberedPassword) : Boolean(prev?.has_remembered_password),
     storage_folder: user.storage_folder || "",
     last_login_at: user.last_login_at || new Date().toISOString(),
   };
@@ -579,12 +582,16 @@ function renderGuestLoginPanel() {
   const banner = document.getElementById("auth-selected-user-banner");
   const userRow = document.getElementById("auth-login-user-row");
   const userInp = document.getElementById("auth-login-user");
+  const passRow = document.getElementById("auth-login-pass-row");
+  const savedPwPill = document.getElementById("auth-saved-pw-pill");
 
   if (!rememberedProfiles.length) {
     selectedSavedUsername = "";
     wrap?.classList.add("hidden");
     banner?.classList.add("hidden");
     userRow?.classList.remove("hidden");
+    savedPwPill?.classList.add("hidden");
+    passRow?.classList.remove("hidden");
     return;
   }
 
@@ -601,7 +608,7 @@ function renderGuestLoginPanel() {
         <div class="auth-avatar" style="background:${esc(p.avatar_color || "#163b84")};">${esc(profileInitials(p.display_name || p.username))}</div>
         <div style="flex:1;min-width:0;">
           <div style="font-weight:800;font-size:0.86rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(p.display_name || p.username)}</div>
-          <div class="muted" style="font-size:0.74rem;">@${esc(p.username)} • ${p.totp_enabled ? "2FA ✓" : "Saved"}</div>
+          <div class="muted" style="font-size:0.74rem;">@${esc(p.username)} • ${p.has_remembered_password ? "Pw Saved + 2FA" : "2FA Required"}</div>
         </div>
         <button class="auth-forget-btn" data-forget-saved="${esc(p.username)}" type="button" title="Forget profile from this device">×</button>
       </div>
@@ -613,8 +620,14 @@ function renderGuestLoginPanel() {
       const pick = () => {
         selectedSavedUsername = card.getAttribute("data-select-saved") || "";
         if (userInp) delete userInp.dataset.manual;
+        if (passRow) delete passRow.dataset.manualPw;
+        pendingPreAuthToken = "";
+        document.getElementById("auth-2fa-login-qr-wrap")?.classList.add("hidden");
+        document.getElementById("btn-auth-login-2fa")?.classList.add("hidden");
         renderGuestLoginPanel();
-        document.getElementById("auth-login-pass")?.focus();
+        const chosenNow = rememberedProfiles.find((x) => x.username === selectedSavedUsername);
+        if (chosenNow?.has_remembered_password) document.getElementById("auth-login-totp")?.focus();
+        else document.getElementById("auth-login-pass")?.focus();
       };
       card.addEventListener("click", pick);
       card.addEventListener("keydown", (e) => {
@@ -658,11 +671,18 @@ function renderGuestLoginPanel() {
     }
     if (nm) nm.textContent = chosen.display_name || chosen.username;
     if (sb) {
-      sb.textContent = `@${chosen.username} • Permanent folder ready — enter only password${chosen.totp_enabled ? " + 2FA code" : ""}`;
+      sb.textContent = chosen.has_remembered_password
+        ? `@${chosen.username} • Saved password ready — enter 6-digit Microsoft Authenticator 2FA code`
+        : `@${chosen.username} • Enter BOTH password and 6-digit 2FA code`;
     }
+    const useSavedPwUi = Boolean(chosen.has_remembered_password && passRow?.dataset?.manualPw !== "1");
+    savedPwPill?.classList.toggle("hidden", !useSavedPwUi);
+    passRow?.classList.toggle("hidden", useSavedPwUi);
   } else {
     banner?.classList.add("hidden");
     userRow?.classList.remove("hidden");
+    savedPwPill?.classList.add("hidden");
+    passRow?.classList.remove("hidden");
   }
 }
 
@@ -691,11 +711,11 @@ function openAuthModal() {
     const secTxt = document.getElementById("auth-2fa-secret-txt");
     if (statusLine) {
       statusLine.textContent = has2fa
-        ? "Status: Microsoft Authenticator 2FA is ACTIVE — every sign-in & Confidential Vault unlock requires your 6-digit code."
-        : "Status: Microsoft Authenticator 2FA pending — scan the QR below and confirm your 6-digit code to block unauthorized logins.";
+        ? "Status: Microsoft Authenticator 2FA is ACTIVE — every sign-in requires BOTH Password and 2FA."
+        : "Status: Microsoft Authenticator 2FA pending — scan the QR below and confirm your 6-digit code now.";
     }
     if (bannerEl) bannerEl.classList.toggle("hidden", has2fa);
-    if (setupBox) setupBox.classList.toggle("hidden", has2fa);
+    if (setupBox) setupBox.classList.remove("hidden");
     if (disBox) disBox.classList.toggle("hidden", !has2fa);
     if (!has2fa && latestTotpSetup && qrPanel && qrBox) {
       qrPanel.classList.remove("hidden");
@@ -713,12 +733,14 @@ function openAuthModal() {
     signedPanel.classList.add("hidden");
     switchAuthTab(activeAuthTab);
     renderGuestLoginPanel();
-    document.getElementById("auth-2fa-login-step")?.classList.toggle("hidden", !pendingPreAuthToken);
+    document.getElementById("btn-auth-login-2fa")?.classList.toggle("hidden", !pendingPreAuthToken);
   }
   document.getElementById("auth-modal").classList.remove("hidden");
   if (!authUser && activeAuthTab === "login") {
     setTimeout(() => {
-      if (selectedSavedUsername) document.getElementById("auth-login-pass")?.focus();
+      const chosen = rememberedProfiles.find((p) => p.username === selectedSavedUsername);
+      if (chosen?.has_remembered_password) document.getElementById("auth-login-totp")?.focus();
+      else if (selectedSavedUsername) document.getElementById("auth-login-pass")?.focus();
       else document.getElementById("auth-login-user")?.focus();
     }, 40);
   }
@@ -763,25 +785,124 @@ function setupControls() {
 
   const useAnotherAccount = () => {
     selectedSavedUsername = "";
+    pendingPreAuthToken = "";
     const inp = document.getElementById("auth-login-user");
+    const passRow = document.getElementById("auth-login-pass-row");
     if (inp) {
       inp.dataset.manual = "1";
       inp.value = "";
     }
+    if (passRow) delete passRow.dataset.manualPw;
+    document.getElementById("auth-2fa-login-qr-wrap")?.classList.add("hidden");
+    document.getElementById("btn-auth-login-2fa")?.classList.add("hidden");
     renderGuestLoginPanel();
     inp?.focus();
   };
   document.getElementById("btn-auth-use-another")?.addEventListener("click", useAnotherAccount);
   document.getElementById("btn-auth-switch-account")?.addEventListener("click", useAnotherAccount);
 
-  document.getElementById("auth-login-pass")?.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") document.getElementById("btn-auth-login")?.click();
-  });
-  document.getElementById("auth-login-totp")?.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") document.getElementById("btn-auth-login-2fa")?.click();
+  document.getElementById("btn-auth-type-pw")?.addEventListener("click", () => {
+    const passRow = document.getElementById("auth-login-pass-row");
+    if (passRow) passRow.dataset.manualPw = "1";
+    renderGuestLoginPanel();
+    document.getElementById("auth-login-pass")?.focus();
   });
 
-  document.getElementById("btn-auth-register")?.addEventListener("click", async () => {
+  document.getElementById("btn-auth-clear-saved-pw")?.addEventListener("click", async () => {
+    const uname = selectedSavedUsername || document.getElementById("auth-login-user")?.value.trim();
+    if (!uname) return;
+    try {
+      await apiRequest("/api/auth/remembered/forget", {
+        method: "POST",
+        body: JSON.stringify({ username: uname, only_password: true }),
+      });
+    } catch {
+      // Ignore network issues
+    }
+    rememberedProfiles = rememberedProfiles.map((p) =>
+      p.username === uname ? { ...p, has_remembered_password: false } : p
+    );
+    saveLocalSavedProfiles(rememberedProfiles);
+    renderGuestLoginPanel();
+    toast(`Cleared saved password for @${uname}.`);
+  });
+
+  const handleLoginSubmit = async () => {
+    const rememberDevice = document.getElementById("auth-login-remember")?.checked ?? true;
+    const uname = (document.getElementById("auth-login-user")?.value.trim() || selectedSavedUsername || "").toLowerCase();
+    const rawPw = document.getElementById("auth-login-pass")?.value || "";
+    const totpCode = document.getElementById("auth-login-totp")?.value.trim() || "";
+    const passRow = document.getElementById("auth-login-pass-row");
+    const chosen = rememberedProfiles.find((p) => p.username === uname);
+    const useSavedPw = Boolean(!rawPw && chosen?.has_remembered_password && passRow?.dataset?.manualPw !== "1");
+
+    if (pendingPreAuthToken && totpCode) {
+      document.getElementById("btn-auth-login-2fa")?.click();
+      return;
+    }
+
+    try {
+      const res = await apiRequest("/api/auth/login", {
+        method: "POST",
+        body: JSON.stringify({
+          username: uname,
+          password: rawPw,
+          use_saved_password: useSavedPw,
+          totp_code: totpCode,
+          remember_device: rememberDevice,
+          remember_password: rememberDevice,
+        }),
+      });
+      if (res.requires_2fa && res.pre_auth_token) {
+        pendingPreAuthToken = res.pre_auth_token;
+        document.getElementById("btn-auth-login-2fa")?.classList.remove("hidden");
+        const qrWrap = document.getElementById("auth-2fa-login-qr-wrap");
+        const qrBox = document.getElementById("auth-2fa-login-qr-box");
+        const secTxt = document.getElementById("auth-2fa-login-secret-txt");
+        if (res.totp_setup && qrWrap && qrBox) {
+          qrWrap.classList.remove("hidden");
+          qrBox.innerHTML = res.totp_setup.qr_svg || "";
+          if (secTxt) secTxt.textContent = res.totp_setup.secret_manual || "";
+        } else {
+          qrWrap?.classList.add("hidden");
+        }
+        document.getElementById("auth-login-totp")?.focus();
+        toast(res.message || "Password verified! Enter your 6-digit Microsoft Authenticator code.");
+        return;
+      }
+      pendingPreAuthToken = "";
+      authUser = res.user;
+      latestRecoveryCode = "";
+      if (rememberDevice) upsertRememberedProfile(res.user, rememberDevice);
+      else removeLocalSavedProfile(res.user.username);
+      setCurrentSpaceId(res.user.space_id);
+      if (passRow) delete passRow.dataset.manualPw;
+      document.getElementById("auth-login-pass").value = "";
+      document.getElementById("auth-login-totp").value = "";
+      document.getElementById("auth-2fa-login-qr-wrap")?.classList.add("hidden");
+      document.getElementById("btn-auth-login-2fa")?.classList.add("hidden");
+      document.getElementById("auth-modal").classList.add("hidden");
+      toast(`Welcome back, ${res.user.display_name}! (Password + 2FA verified)`);
+      await refresh();
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+
+  document.getElementById("auth-pane-login")?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    handleLoginSubmit();
+  });
+
+  document.getElementById("auth-login-totp")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      if (pendingPreAuthToken) document.getElementById("btn-auth-login-2fa")?.click();
+      else handleLoginSubmit();
+    }
+  });
+
+  const handleRegisterSubmit = async () => {
     const rememberDevice = document.getElementById("auth-reg-remember")?.checked ?? true;
     try {
       const res = await apiRequest("/api/auth/register", {
@@ -795,17 +916,18 @@ function setupControls() {
           village_or_city: document.getElementById("auth-reg-loc").value.trim() || "India",
           caregiver_phone: document.getElementById("auth-reg-phone").value.trim(),
           remember_device: rememberDevice,
+          remember_password: rememberDevice,
         }),
       });
       authUser = res.user;
       latestRecoveryCode = res.recovery_code || "";
       latestTotpSetup = res.totp_setup || null;
-      if (rememberDevice) upsertRememberedProfile(res.user);
+      if (rememberDevice) upsertRememberedProfile(res.user, rememberDevice);
       else removeLocalSavedProfile(res.user.username);
       setCurrentSpaceId(res.user.space_id);
       toast(
         latestTotpSetup
-          ? "Profile saved to permanent folder! Scan the Microsoft Authenticator QR below & confirm 6-digit code."
+          ? "Profile saved! Scan Microsoft Authenticator QR below — both Password & 2FA protect future logins."
           : "Isolated private profile saved to permanent folder!"
       );
       openAuthModal();
@@ -813,40 +935,11 @@ function setupControls() {
     } catch (err) {
       toast(err.message);
     }
-  });
+  };
 
-  document.getElementById("btn-auth-login")?.addEventListener("click", async () => {
-    const rememberDevice = document.getElementById("auth-login-remember")?.checked ?? true;
-    const uname = document.getElementById("auth-login-user").value.trim() || selectedSavedUsername;
-    try {
-      const res = await apiRequest("/api/auth/login", {
-        method: "POST",
-        body: JSON.stringify({
-          username: uname,
-          password: document.getElementById("auth-login-pass").value,
-          remember_device: rememberDevice,
-        }),
-      });
-      if (res.requires_2fa && res.pre_auth_token) {
-        pendingPreAuthToken = res.pre_auth_token;
-        document.getElementById("auth-2fa-login-step")?.classList.remove("hidden");
-        document.getElementById("auth-login-totp")?.focus();
-        toast(res.message || "Enter your 6-digit Microsoft Authenticator code.");
-        return;
-      }
-      pendingPreAuthToken = "";
-      authUser = res.user;
-      latestRecoveryCode = "";
-      if (rememberDevice) upsertRememberedProfile(res.user);
-      else removeLocalSavedProfile(res.user.username);
-      setCurrentSpaceId(res.user.space_id);
-      document.getElementById("auth-login-pass").value = "";
-      document.getElementById("auth-modal").classList.add("hidden");
-      toast(`Welcome back, ${res.user.display_name}!`);
-      await refresh();
-    } catch (err) {
-      toast(err.message);
-    }
+  document.getElementById("auth-pane-register")?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    handleRegisterSubmit();
   });
 
   document.getElementById("btn-auth-login-2fa")?.addEventListener("click", async () => {
@@ -859,23 +952,48 @@ function setupControls() {
     try {
       const res = await apiRequest("/api/auth/login-2fa", {
         method: "POST",
-        body: JSON.stringify({ pre_auth_token: pendingPreAuthToken, totp_code, remember_device: rememberDevice }),
+        body: JSON.stringify({
+          pre_auth_token: pendingPreAuthToken,
+          totp_code,
+          remember_device: rememberDevice,
+          remember_password: rememberDevice,
+        }),
       });
       pendingPreAuthToken = "";
       authUser = res.user;
       latestRecoveryCode = "";
-      if (rememberDevice) upsertRememberedProfile(res.user);
+      if (rememberDevice) upsertRememberedProfile(res.user, rememberDevice);
       else removeLocalSavedProfile(res.user.username);
       setCurrentSpaceId(res.user.space_id);
+      const passRow = document.getElementById("auth-login-pass-row");
+      if (passRow) delete passRow.dataset.manualPw;
       document.getElementById("auth-login-pass").value = "";
       document.getElementById("auth-login-totp").value = "";
-      document.getElementById("auth-2fa-login-step")?.classList.add("hidden");
+      document.getElementById("auth-2fa-login-qr-wrap")?.classList.add("hidden");
+      document.getElementById("btn-auth-login-2fa")?.classList.add("hidden");
       document.getElementById("auth-modal").classList.add("hidden");
-      toast(`Welcome back, ${res.user.display_name}!`);
+      toast(`Welcome back, ${res.user.display_name}! (Password + 2FA verified)`);
       await refresh();
     } catch (err) {
       toast(err.message);
     }
+  });
+
+  document.getElementById("btn-auth-clear-pw-device")?.addEventListener("click", async () => {
+    if (!authUser?.username) return;
+    try {
+      await apiRequest("/api/auth/remembered/forget", {
+        method: "POST",
+        body: JSON.stringify({ username: authUser.username, only_password: true }),
+      });
+    } catch {
+      // Ignore network issues
+    }
+    rememberedProfiles = rememberedProfiles.map((p) =>
+      p.username === authUser.username ? { ...p, has_remembered_password: false } : p
+    );
+    saveLocalSavedProfiles(rememberedProfiles);
+    toast(`Cleared saved password on this device for @${authUser.username}.`);
   });
 
   document.getElementById("btn-auth-save-pc-folder")?.addEventListener("click", async () => {
@@ -984,28 +1102,6 @@ function setupControls() {
     }
   });
 
-  document.getElementById("btn-auth-2fa-disable")?.addEventListener("click", async () => {
-    const password = document.getElementById("auth-2fa-dis-pw")?.value || "";
-    const totp_code = document.getElementById("auth-2fa-dis-code")?.value.trim() || "";
-    try {
-      const res = await apiRequest("/api/auth/2fa/disable", {
-        method: "POST",
-        body: JSON.stringify({ password, totp_code }),
-      });
-      authUser = res.user;
-      if (rememberedProfiles.some((p) => p.username === res.user.username)) {
-        upsertRememberedProfile(res.user);
-      }
-      document.getElementById("auth-2fa-dis-pw").value = "";
-      document.getElementById("auth-2fa-dis-code").value = "";
-      toast(res.message || "2FA disabled.");
-      openAuthModal();
-      await refresh();
-    } catch (err) {
-      toast(err.message);
-    }
-  });
-
   document.getElementById("btn-auth-logout")?.addEventListener("click", async () => {
     const oldSpace = getCurrentSpaceId();
     try {
@@ -1018,22 +1114,32 @@ function setupControls() {
     latestRecoveryCode = "";
     latestTotpSetup = null;
     pendingPreAuthToken = "";
+    const passRow = document.getElementById("auth-login-pass-row");
+    if (passRow) delete passRow.dataset.manualPw;
+    document.getElementById("auth-login-totp").value = "";
+    document.getElementById("auth-2fa-login-qr-wrap")?.classList.add("hidden");
+    document.getElementById("btn-auth-login-2fa")?.classList.add("hidden");
     setCurrentSpaceId("DEMO-INDIA");
     document.getElementById("auth-modal").classList.add("hidden");
-    toast("Private profile locked & local cache cleared.");
+    toast("Private profile locked & cache cleared. Saved credential stays protected by mandatory 2FA.");
     await refresh();
   });
 
   document.getElementById("btn-auth-recover")?.addEventListener("click", async () => {
+    const recUser = document.getElementById("auth-rec-user").value.trim().toLowerCase();
     try {
       const res = await apiRequest("/api/auth/recover", {
         method: "POST",
         body: JSON.stringify({
-          username: document.getElementById("auth-rec-user").value.trim(),
+          username: recUser,
           recovery_code: document.getElementById("auth-rec-code").value.trim(),
           new_password: document.getElementById("auth-rec-newpass").value,
         }),
       });
+      rememberedProfiles = rememberedProfiles.map((p) =>
+        p.username === recUser ? { ...p, has_remembered_password: false } : p
+      );
+      saveLocalSavedProfiles(rememberedProfiles);
       toast(`Password reset! New recovery code: ${res.recovery_code}`);
       document.getElementById("auth-rec-newpass").value = "";
     } catch (err) {
@@ -1050,6 +1156,12 @@ function setupControls() {
           new_password: document.getElementById("auth-chg-new").value,
         }),
       });
+      if (authUser?.username) {
+        rememberedProfiles = rememberedProfiles.map((p) =>
+          p.username === authUser.username ? { ...p, has_remembered_password: false } : p
+        );
+        saveLocalSavedProfiles(rememberedProfiles);
+      }
       document.getElementById("auth-chg-cur").value = "";
       document.getElementById("auth-chg-new").value = "";
       toast(res.message || "Password updated!");
