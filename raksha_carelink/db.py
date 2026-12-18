@@ -27,10 +27,11 @@ from .security import (
     verify_pin,
 )
 
+_ENV_PERM_DIR = (os.environ.get("RAKSHA_PERMANENT_DIR") or "").strip()
 DEFAULT_DB_PATH = (
     Path("/tmp/raksha_carelink.db")
     if (os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"))
-    else Path(__file__).resolve().parent.parent / "data" / "raksha_carelink.db"
+    else ((Path(_ENV_PERM_DIR) / "raksha_carelink.db") if _ENV_PERM_DIR else (Path(__file__).resolve().parent.parent / "data" / "raksha_carelink.db"))
 )
 
 

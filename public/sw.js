@@ -1,4 +1,4 @@
-const CACHE_NAME = "rakshacarelink-v13";
+const CACHE_NAME = "rakshacarelink-v14";
 const SHELL = [
   "/",
   "/index.html",

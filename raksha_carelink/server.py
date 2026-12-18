@@ -56,14 +56,16 @@ _SERVERLESS_STATE: dict[str, Any] = {}
 def _get_serverless_state() -> dict[str, Any]:
     if not _SERVERLESS_STATE:
         db = Database()
+        perm_dir = Path(db.db_path).parent / "permanent_profiles"
+        key_dir = perm_dir / ".keys"
         _SERVERLESS_STATE["db"] = db
-        _SERVERLESS_STATE["auth"] = AuthRegistry(Path(db.db_path).parent / "raksha_auth_accounts.db")
+        _SERVERLESS_STATE["auth"] = AuthRegistry(Path(db.db_path).parent / "raksha_auth_accounts.db", profiles_dir=perm_dir)
         _SERVERLESS_STATE["public_dir"] = PUBLIC_DIR
         _SERVERLESS_STATE["waf"] = WAFEngine()
         _SERVERLESS_STATE["limiter"] = SlidingWindowRateLimiter()
-        _SERVERLESS_STATE["csrf"] = CSRFManager()
-        _SERVERLESS_STATE["sessions"] = SessionTokenManager()
-        _SERVERLESS_STATE["vault_cipher"] = VaultCipher()
+        _SERVERLESS_STATE["csrf"] = CSRFManager(key_dir=key_dir)
+        _SERVERLESS_STATE["sessions"] = SessionTokenManager(key_dir=key_dir)
+        _SERVERLESS_STATE["vault_cipher"] = VaultCipher(key_dir=key_dir)
     return _SERVERLESS_STATE
 
 
@@ -277,14 +279,76 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
         db = self._active_db_or_forbid(body=body, query=query)
         return db if db is not None else self.db
 
-    def _apply_common_headers(self, extra_headers: dict[str, str] | None = None) -> None:
+    def _remembered_profiles(self) -> list[dict[str, Any]]:
+        morsel = self._parse_cookies().get("rc_remembered_users")
+        if not morsel or not morsel.value:
+            return []
+        entries = self.sessions.verify_remembered_profiles(morsel.value)
+        validated: list[dict[str, Any]] = []
+        for entry in entries:
+            acct = self.auth.get_account_by_username(entry["username"])
+            if acct is None:
+                continue
+            validated.append(
+                {
+                    "username": acct["username"],
+                    "display_name": acct["display_name"],
+                    "avatar_color": acct["avatar_color"],
+                    "totp_enabled": acct["totp_enabled"],
+                    "storage_folder": acct["storage_folder"],
+                    "last_login_at": acct["last_login_at"],
+                }
+            )
+        return validated
+
+    def _remembered_cookie_header(
+        self,
+        user: dict[str, Any] | None = None,
+        remember: bool = True,
+        forget_username: str | None = None,
+        clear_all: bool = False,
+        only_if_present: bool = False,
+    ) -> str | None:
+        if clear_all:
+            return f"rc_remembered_users=; {self._cookie_suffix()}; Max-Age=0"
+        current = self._remembered_profiles()
+        if only_if_present and user is not None:
+            uname = str(user.get("username", "")).strip().lower()
+            if not any(p["username"] == uname for p in current):
+                return None
+        if forget_username:
+            target = forget_username.strip().lower()
+            updated = [p for p in current if p["username"] != target]
+            if not updated:
+                return f"rc_remembered_users=; {self._cookie_suffix()}; Max-Age=0"
+            tok = self.sessions.issue_remembered_profiles(updated)
+            return f"rc_remembered_users={tok}; {self._cookie_suffix()}; Max-Age=2592000"
+        if user is not None:
+            uname = str(user.get("username", "")).strip().lower()
+            others = [p for p in current if p["username"] != uname]
+            if remember:
+                updated = [user, *others][:8]
+                tok = self.sessions.issue_remembered_profiles(updated)
+                return f"rc_remembered_users={tok}; {self._cookie_suffix()}; Max-Age=2592000"
+            if not others:
+                return f"rc_remembered_users=; {self._cookie_suffix()}; Max-Age=0"
+            tok = self.sessions.issue_remembered_profiles(others)
+            return f"rc_remembered_users={tok}; {self._cookie_suffix()}; Max-Age=2592000"
+        return None
+
+    def _apply_common_headers(self, extra_headers: dict[str, Any] | list[tuple[str, str]] | None = None) -> None:
         for k, v in build_security_headers().items():
             self.send_header(k, v)
         if extra_headers:
-            for k, v in extra_headers.items():
-                self.send_header(k, v)
+            items = extra_headers.items() if isinstance(extra_headers, dict) else extra_headers
+            for k, v in items:
+                if isinstance(v, (list, tuple)):
+                    for sub in v:
+                        self.send_header(k, str(sub))
+                else:
+                    self.send_header(k, str(v))
 
-    def _send_json(self, status: int, payload: Any, extra_headers: dict[str, str] | None = None) -> None:
+    def _send_json(self, status: int, payload: Any, extra_headers: dict[str, Any] | list[tuple[str, str]] | None = None) -> None:
         raw = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -533,7 +597,15 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
         if path == "/api/auth/me":
             sess = self._current_session()
             if not sess:
-                self._send_json(HTTPStatus.OK, {"authenticated": False, "user": None, "vault_unlocked": False})
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "authenticated": False,
+                        "user": None,
+                        "vault_unlocked": False,
+                        "remembered_profiles": self._remembered_profiles(),
+                    },
+                )
                 return
             acct = self.auth.get_account_by_id(int(sess["uid"]))
             user_info = acct or {
@@ -542,6 +614,7 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
                 "display_name": sess["usr"],
                 "space_id": sess["spc"],
                 "totp_enabled": False,
+                "storage_folder": str(self.auth.get_user_folder(str(sess["usr"]))),
             }
             self._send_json(
                 HTTPStatus.OK,
@@ -549,6 +622,31 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
                     "authenticated": True,
                     "user": user_info,
                     "vault_unlocked": bool(self._current_vault_unlock(sess)),
+                    "remembered_profiles": self._remembered_profiles(),
+                },
+            )
+            return
+
+        if path == "/api/auth/remembered":
+            self._send_json(HTTPStatus.OK, {"profiles": self._remembered_profiles()})
+            return
+
+        if path == "/api/auth/profile-backup":
+            sess = self._current_session()
+            if not sess:
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Sign in first to access your permanent profile folder backup."})
+                return
+            user_db = get_database_for_space(str(sess["spc"]), self.db)
+            folder_path = self.auth.sync_permanent_profile_folder(str(sess["usr"]), user_db=user_db, cipher=self.vault_cipher)
+            enc_file = Path(folder_path) / "profile_details.enc"
+            meta_file = Path(folder_path) / "account_meta.json"
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "storage_folder": folder_path,
+                    "download_filename": f"{sess['usr']}-raksha-permanent-profile.json",
+                    "account_meta": json.loads(meta_file.read_text(encoding="utf-8")) if meta_file.exists() else {},
+                    "encrypted_profile_blob": enc_file.read_text(encoding="utf-8").strip() if enc_file.exists() else "",
                 },
             )
             return
@@ -760,12 +858,14 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
                 self._send_json(code, {"error": msg})
                 return
             user = out["user"]
+            remember_dev = bool(body.get("remember_device", True))
             sess_tok = self.sessions.issue_session(user["id"], user["username"], user["space_id"], user["token_version"])
             self.db.log_audit("AUTH_GUARD", "REGISTER_USER_ACCOUNT", user["username"], ip, "CREATED")
             reg_payload: dict[str, Any] = {
                 "authenticated": True,
                 "user": user,
                 "recovery_code": out["recovery_code"],
+                "storage_folder": out.get("storage_folder", user.get("storage_folder", "")),
                 "message": msg,
             }
             if out.get("totp_setup"):
@@ -776,11 +876,11 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
                     "secret_manual": setup["secret_manual"],
                     "qr_svg": qr_svg,
                 }
-            self._send_json(
-                code,
-                reg_payload,
-                extra_headers={"Set-Cookie": f"rc_auth_session={sess_tok}; {self._cookie_suffix()}; Max-Age=86400"},
-            )
+            cookies_out = [f"rc_auth_session={sess_tok}; {self._cookie_suffix()}; Max-Age=86400"]
+            rmb_hdr = self._remembered_cookie_header(user=user, remember=remember_dev)
+            if rmb_hdr:
+                cookies_out.append(rmb_hdr)
+            self._send_json(code, reg_payload, extra_headers={"Set-Cookie": cookies_out})
             return
 
         if path == "/api/auth/login":
@@ -791,6 +891,7 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
                 self._send_json(code, {"error": msg})
                 return
             user = out["user"]
+            remember_dev = bool(body.get("remember_device", True))
             if out.get("requires_2fa"):
                 pre_tok = self.sessions.issue_session(
                     user["id"],
@@ -812,18 +913,21 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
                     },
                 )
                 return
+            user_db = get_database_for_space(user["space_id"], self.db)
+            self.auth.sync_permanent_profile_folder(user["username"], user_db=user_db, cipher=self.vault_cipher)
             sess_tok = self.sessions.issue_session(user["id"], user["username"], user["space_id"], user["token_version"])
             self.db.log_audit("AUTH_GUARD", "LOGIN_SUCCESS", user["username"], ip, "OK")
-            self._send_json(
-                code,
-                {"authenticated": True, "user": user, "message": msg},
-                extra_headers={"Set-Cookie": f"rc_auth_session={sess_tok}; {self._cookie_suffix()}; Max-Age=86400"},
-            )
+            cookies_out = [f"rc_auth_session={sess_tok}; {self._cookie_suffix()}; Max-Age=86400"]
+            rmb_hdr = self._remembered_cookie_header(user=user, remember=remember_dev)
+            if rmb_hdr:
+                cookies_out.append(rmb_hdr)
+            self._send_json(code, {"authenticated": True, "user": user, "message": msg}, extra_headers={"Set-Cookie": cookies_out})
             return
 
         if path == "/api/auth/login-2fa":
             pre_tok = str(body.get("pre_auth_token", "")).strip()
             totp_code = str(body.get("totp_code", "")).strip()
+            remember_dev = bool(body.get("remember_device", True))
             pre = self.sessions.verify_session(pre_tok, expected_purpose="pre_2fa")
             if not pre:
                 self.limiter.record_threat_strike(ip)
@@ -836,12 +940,33 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
                 self._send_json(code, {"error": msg})
                 return
             user = out["user"]
+            user_db = get_database_for_space(user["space_id"], self.db)
+            self.auth.sync_permanent_profile_folder(user["username"], user_db=user_db, cipher=self.vault_cipher)
             sess_tok = self.sessions.issue_session(user["id"], user["username"], user["space_id"], user["token_version"])
             self.db.log_audit("AUTH_2FA", "LOGIN_2FA_VERIFIED", user["username"], ip, "OK")
+            cookies_out = [f"rc_auth_session={sess_tok}; {self._cookie_suffix()}; Max-Age=86400"]
+            rmb_hdr = self._remembered_cookie_header(user=user, remember=remember_dev)
+            if rmb_hdr:
+                cookies_out.append(rmb_hdr)
             self._send_json(
                 HTTPStatus.OK,
                 {"authenticated": True, "user": user, "message": "Signed in with Microsoft Authenticator 2FA!"},
-                extra_headers={"Set-Cookie": f"rc_auth_session={sess_tok}; {self._cookie_suffix()}; Max-Age=86400"},
+                extra_headers={"Set-Cookie": cookies_out},
+            )
+            return
+
+        if path == "/api/auth/remembered/forget":
+            clear_all = bool(body.get("all", False))
+            uname = str(body.get("username", "")).strip().lower()
+            hdr = self._remembered_cookie_header(forget_username=None if clear_all else uname, clear_all=clear_all)
+            if clear_all:
+                remaining: list[dict[str, Any]] = []
+            else:
+                remaining = [p for p in self._remembered_profiles() if p["username"] != uname]
+            self._send_json(
+                HTTPStatus.OK,
+                {"profiles": remaining},
+                extra_headers={"Set-Cookie": hdr} if hdr else None,
             )
             return
 
@@ -879,8 +1004,15 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
                 self.limiter.record_threat_strike(ip)
                 self._send_json(code, {"error": msg})
                 return
+            user_db = get_database_for_space(str(sess["spc"]), self.db)
+            self.auth.sync_permanent_profile_folder(str(sess["usr"]), user_db=user_db, cipher=self.vault_cipher)
             self.db.log_audit("AUTH_2FA", "ENABLE_MICROSOFT_AUTHENTICATOR_2FA", str(sess["usr"]), ip, "ACTIVE")
-            self._send_json(HTTPStatus.OK, {"ok": True, "message": msg, "user": out["user"]})
+            rmb_hdr = self._remembered_cookie_header(user=out["user"], remember=True, only_if_present=True)
+            self._send_json(
+                HTTPStatus.OK,
+                {"ok": True, "message": msg, "user": out["user"]},
+                extra_headers={"Set-Cookie": rmb_hdr} if rmb_hdr else None,
+            )
             return
 
         if path == "/api/auth/2fa/disable":
@@ -898,16 +1030,18 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
                 self.limiter.record_threat_strike(ip)
                 self._send_json(code, {"error": msg})
                 return
+            user_db = get_database_for_space(str(sess["spc"]), self.db)
+            self.auth.sync_permanent_profile_folder(str(sess["usr"]), user_db=user_db, cipher=self.vault_cipher)
             self.db.log_audit("AUTH_2FA", "DISABLE_2FA", str(sess["usr"]), ip, "DISABLED")
-            self.send_response(HTTPStatus.OK)
-            raw = json.dumps({"ok": True, "message": msg, "user": out["user"]}, ensure_ascii=False, indent=2).encode("utf-8")
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Set-Cookie", f"rc_vault_unlock=; {self._cookie_suffix()}; Max-Age=0")
-            self._apply_common_headers()
-            self.end_headers()
-            self.wfile.write(raw)
+            cookies_out = [f"rc_vault_unlock=; {self._cookie_suffix()}; Max-Age=0"]
+            rmb_hdr = self._remembered_cookie_header(user=out["user"], remember=True, only_if_present=True)
+            if rmb_hdr:
+                cookies_out.append(rmb_hdr)
+            self._send_json(
+                HTTPStatus.OK,
+                {"ok": True, "message": msg, "user": out["user"]},
+                extra_headers={"Set-Cookie": cookies_out},
+            )
             return
 
         if path == "/api/auth/logout":
@@ -1508,6 +1642,9 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
 
         if path == "/api/profile":
             db.update_profile(body)
+            sess = self._current_session()
+            if sess and str(sess["spc"]) == db.space_id:
+                self.auth.sync_permanent_profile_folder(str(sess["usr"]), user_db=db, cipher=self.vault_cipher)
             db.log_audit("PATIENT_ADMIN", "UPDATE_PHI_PROFILE", "citizen_profile", ip, "OK")
             self._send_json(HTTPStatus.OK, {"updated": True})
             return
@@ -1559,9 +1696,11 @@ def create_server(
 ) -> ThreadingHTTPServer:
     pub = Path(public_dir or PUBLIC_DIR)
     db = Database(db_path=db_path)
+    perm_dir = Path(db.db_path).parent / "permanent_profiles"
+    key_dir = perm_dir / ".keys"
     server = ThreadingHTTPServer((host, port), RakshaCareLinkHandler)
     server.db = db  # type: ignore[attr-defined]
-    server.auth = AuthRegistry(Path(db.db_path).parent / "raksha_auth_accounts.db")  # type: ignore[attr-defined]
+    server.auth = AuthRegistry(Path(db.db_path).parent / "raksha_auth_accounts.db", profiles_dir=perm_dir)  # type: ignore[attr-defined]
     server.public_dir = pub  # type: ignore[attr-defined]
     server.waf = WAFEngine()  # type: ignore[attr-defined]
     server.limiter = SlidingWindowRateLimiter(  # type: ignore[attr-defined]
@@ -1569,7 +1708,7 @@ def create_server(
         sensitive_limit=sensitive_rate_limit,
         quarantine_threshold=quarantine_threshold,
     )
-    server.csrf = CSRFManager()  # type: ignore[attr-defined]
-    server.sessions = SessionTokenManager()  # type: ignore[attr-defined]
-    server.vault_cipher = VaultCipher()  # type: ignore[attr-defined]
+    server.csrf = CSRFManager(key_dir=key_dir)  # type: ignore[attr-defined]
+    server.sessions = SessionTokenManager(key_dir=key_dir)  # type: ignore[attr-defined]
+    server.vault_cipher = VaultCipher(key_dir=key_dir)  # type: ignore[attr-defined]
     return server

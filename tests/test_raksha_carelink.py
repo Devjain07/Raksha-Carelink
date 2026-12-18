@@ -1531,6 +1531,152 @@ class RakshaCareLinkSecurityAndApiTests(unittest.TestCase):
             srv.server_close()
             tmp.cleanup()
 
+    def test_permanent_profile_folder_persistent_keys_and_remembered_login(self) -> None:
+        import time as _time
+
+        tmp = tempfile.TemporaryDirectory()
+        db_file = Path(tmp.name) / "perm.db"
+
+        def make_opener_client() -> tuple[http.cookiejar.CookieJar, urllib.request.OpenerDirector]:
+            cj = http.cookiejar.CookieJar()
+            return cj, urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+
+        def call_srv(srv: http.server.ThreadingHTTPServer, op: urllib.request.OpenerDirector, tok: str, path: str, method: str = "GET", payload: object | None = None) -> tuple[int, dict[str, Any]]:
+            hdrs: dict[str, str] = {}
+            data = None
+            if payload is not None:
+                data = json.dumps(payload).encode("utf-8")
+                hdrs["Content-Type"] = "application/json"
+            if method in ("POST", "PATCH"):
+                hdrs["X-CSRF-Token"] = tok
+            req = urllib.request.Request(f"http://127.0.0.1:{srv.server_port}{path}", data=data, headers=hdrs, method=method)
+            try:
+                with op.open(req, timeout=5) as resp:
+                    raw = resp.read()
+                    return resp.status, (json.loads(raw.decode("utf-8")) if raw else {})
+            except urllib.error.HTTPError as err:
+                raw = err.read()
+                err.close()
+                return err.code, (json.loads(raw.decode("utf-8")) if raw else {})
+
+        srv1 = create_server(host="127.0.0.1", port=0, db_path=db_file, public_dir=PUBLIC_DIR, quarantine_threshold=20)
+        t1 = threading.Thread(target=srv1.serve_forever, daemon=True)
+        t1.start()
+        _, op_owner = make_opener_client()
+        _, op_stranger = make_opener_client()
+        try:
+            _, csrf_obj = call_srv(srv1, op_owner, "", "/api/security/csrf")
+            tok1 = csrf_obj["csrf_token"]
+            _, stranger_csrf = call_srv(srv1, op_stranger, "", "/api/security/csrf")
+            tok_s = stranger_csrf["csrf_token"]
+
+            st_reg, reg = call_srv(
+                srv1,
+                op_owner,
+                tok1,
+                "/api/auth/register",
+                "POST",
+                {
+                    "username": "arjun.m",
+                    "password": "ArjunStrong2026!",
+                    "full_name": "Arjun Mehta",
+                    "blood_group": "A-",
+                    "village_or_city": "Jaipur",
+                    "remember_device": True,
+                },
+            )
+            self.assertEqual(st_reg, 201)
+            folder = Path(reg["storage_folder"])
+            self.assertTrue(folder.exists())
+            meta_file = folder / "account_meta.json"
+            enc_file = folder / "profile_details.enc"
+            self.assertTrue(meta_file.exists())
+            self.assertTrue(enc_file.exists())
+
+            # Activate 2FA and update sensitive medical allergy; verify permanent folder encrypts PII
+            secret = reg["totp_setup"]["secret_manual"]
+            st_c, _ = call_srv(
+                srv1,
+                op_owner,
+                tok1,
+                "/api/auth/2fa/confirm",
+                "POST",
+                {"totp_code": compute_totp(secret, for_time=int(_time.time()) - 30)},
+            )
+            self.assertEqual(st_c, 200)
+
+            st_patch, _ = call_srv(
+                srv1,
+                op_owner,
+                tok1,
+                "/api/profile",
+                "PATCH",
+                {"allergies": ["Aspirin"], "village_or_city": "Jaipur South"},
+            )
+            self.assertEqual(st_patch, 200)
+            self.assertNotIn("Aspirin", meta_file.read_text(encoding="utf-8"))
+            self.assertNotIn("Aspirin", enc_file.read_text(encoding="utf-8"))
+            decrypted = srv1.auth.read_permanent_profile_backup("arjun.m", srv1.vault_cipher)  # type: ignore[attr-defined]
+            self.assertIsNotNone(decrypted)
+            self.assertEqual(decrypted["profile"]["allergies"], ["Aspirin"])
+
+            st_bk, bk = call_srv(srv1, op_owner, tok1, "/api/auth/profile-backup")
+            self.assertEqual(st_bk, 200)
+            self.assertEqual(bk["download_filename"], "arjun.m-raksha-permanent-profile.json")
+            self.assertTrue(bk["encrypted_profile_blob"].startswith("v1:"))
+
+            # Log out: owner's browser keeps remembered non-sensitive profile tile; stranger sees none
+            call_srv(srv1, op_owner, tok1, "/api/auth/logout", "POST", {})
+            st_bk_out, _ = call_srv(srv1, op_owner, tok1, "/api/auth/profile-backup")
+            self.assertEqual(st_bk_out, 401)
+            _, rmb_owner = call_srv(srv1, op_owner, tok1, "/api/auth/remembered")
+            self.assertEqual([p["username"] for p in rmb_owner["profiles"]], ["arjun.m"])
+            self.assertTrue(rmb_owner["profiles"][0]["totp_enabled"])
+
+            _, rmb_stranger = call_srv(srv1, op_stranger, tok_s, "/api/auth/remembered")
+            self.assertEqual(rmb_stranger["profiles"], [])
+        finally:
+            srv1.shutdown()
+            srv1.server_close()
+
+        # Simulate complete server restart on the same permanent folder -> keys & 2FA still verify!
+        srv2 = create_server(host="127.0.0.1", port=0, db_path=db_file, public_dir=PUBLIC_DIR, quarantine_threshold=20)
+        t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+        t2.start()
+        try:
+            _, csrf2 = call_srv(srv2, op_owner, "", "/api/security/csrf")
+            tok2 = csrf2["csrf_token"]
+
+            st_me, me2 = call_srv(srv2, op_owner, tok2, "/api/auth/me")
+            self.assertEqual(st_me, 200)
+            self.assertFalse(me2["authenticated"])
+            self.assertEqual([p["username"] for p in me2["remembered_profiles"]], ["arjun.m"])
+
+            # Re-login using remembered username (only password + 2FA needed) after server restart
+            remembered_usr = me2["remembered_profiles"][0]["username"]
+            st_l1, l1 = call_srv(srv2, op_owner, tok2, "/api/auth/login", "POST", {"username": remembered_usr, "password": "ArjunStrong2026!"})
+            self.assertEqual(st_l1, 200)
+            self.assertTrue(l1["requires_2fa"])
+            st_l2, l2 = call_srv(
+                srv2,
+                op_owner,
+                tok2,
+                "/api/auth/login-2fa",
+                "POST",
+                {"pre_auth_token": l1["pre_auth_token"], "totp_code": compute_totp(secret, for_time=int(_time.time()) + 30)},
+            )
+            self.assertEqual(st_l2, 200)
+            self.assertTrue(l2["authenticated"])
+
+            # Forget profile from device removes quick-login tile while preserving permanent folder on disk
+            _, fgt = call_srv(srv2, op_owner, tok2, "/api/auth/remembered/forget", "POST", {"username": "arjun.m"})
+            self.assertEqual(fgt["profiles"], [])
+            self.assertTrue(folder.exists())
+        finally:
+            srv2.shutdown()
+            srv2.server_close()
+            tmp.cleanup()
+
 
 class VercelServerlessConfigTests(unittest.TestCase):
     def test_vercel_json_and_bare_serverless_handler(self) -> None:

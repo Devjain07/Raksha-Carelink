@@ -43,9 +43,37 @@ if (!["home", "monitor", "raksha", "referral", "recovery", "emergency", "vault",
   currentMode = "home";
 }
 
+const SAVED_PROFILES_KEY = "raksha_saved_profiles_v1";
+
+function loadLocalSavedProfiles() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SAVED_PROFILES_KEY) || "[]");
+    return Array.isArray(raw) ? raw : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveLocalSavedProfiles(list) {
+  try {
+    localStorage.setItem(SAVED_PROFILES_KEY, JSON.stringify((list || []).slice(0, 8)));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function profileInitials(name) {
+  const parts = String(name || "U").trim().split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+  return String(parts[0] || "U").slice(0, 2).toUpperCase();
+}
+
 let currentLang = localStorage.getItem("rc_lang") || "en";
 let currentBundle = null;
 let authUser = null;
+let rememberedProfiles = loadLocalSavedProfiles();
+let selectedSavedUsername = rememberedProfiles[0]?.username || "";
+let activeAuthTab = "login";
 let latestRecoveryCode = "";
 let latestTotpSetup = null;
 let pendingPreAuthToken = "";
@@ -325,12 +353,49 @@ async function renderCurrentView() {
   else await renderEmergencyView(root, currentBundle, ctx);
 }
 
+function upsertRememberedProfile(user) {
+  if (!user?.username) return;
+  const entry = {
+    username: String(user.username).toLowerCase(),
+    display_name: user.display_name || user.username,
+    avatar_color: user.avatar_color || "#163b84",
+    totp_enabled: Boolean(user.totp_enabled),
+    storage_folder: user.storage_folder || "",
+    last_login_at: user.last_login_at || new Date().toISOString(),
+  };
+  rememberedProfiles = [entry, ...rememberedProfiles.filter((p) => p.username !== entry.username)].slice(0, 8);
+  selectedSavedUsername = entry.username;
+  saveLocalSavedProfiles(rememberedProfiles);
+}
+
+function removeLocalSavedProfile(username) {
+  const clean = String(username || "").trim().toLowerCase();
+  rememberedProfiles = rememberedProfiles.filter((p) => p.username !== clean);
+  if (selectedSavedUsername === clean) {
+    selectedSavedUsername = rememberedProfiles[0]?.username || "";
+  }
+  saveLocalSavedProfiles(rememberedProfiles);
+}
+
 async function syncAuthSession() {
   try {
     const me = await apiRequest("/api/auth/me");
+    if (Array.isArray(me?.remembered_profiles)) {
+      const serverList = me.remembered_profiles;
+      const serverNames = new Set(serverList.map((p) => p.username));
+      const extras = rememberedProfiles.filter((p) => !serverNames.has(p.username));
+      rememberedProfiles = [...serverList, ...extras].slice(0, 8);
+      saveLocalSavedProfiles(rememberedProfiles);
+      if (!selectedSavedUsername && rememberedProfiles.length) {
+        selectedSavedUsername = rememberedProfiles[0].username;
+      }
+    }
     if (me?.authenticated && me.user) {
       authUser = me.user;
       setCurrentSpaceId(me.user.space_id);
+      if (rememberedProfiles.some((p) => p.username === me.user.username)) {
+        upsertRememberedProfile(me.user);
+      }
     } else {
       authUser = null;
       if (getCurrentSpaceId().startsWith("USR-")) {
@@ -489,18 +554,134 @@ function openWorkspaceModal() {
   });
 }
 
+function switchAuthTab(tabName) {
+  activeAuthTab = ["login", "register", "recover"].includes(tabName) ? tabName : "login";
+  const map = {
+    login: ["btn-auth-tab-login", "auth-pane-login"],
+    register: ["btn-auth-tab-register", "auth-pane-register"],
+    recover: ["btn-auth-tab-recover", "auth-pane-recover"],
+  };
+  Object.entries(map).forEach(([name, [btnId, paneId]]) => {
+    const active = name === activeAuthTab;
+    const btn = document.getElementById(btnId);
+    const pane = document.getElementById(paneId);
+    if (btn) {
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    }
+    if (pane) pane.classList.toggle("hidden", !active);
+  });
+}
+
+function renderGuestLoginPanel() {
+  const wrap = document.getElementById("auth-saved-wrap");
+  const listEl = document.getElementById("auth-saved-list");
+  const banner = document.getElementById("auth-selected-user-banner");
+  const userRow = document.getElementById("auth-login-user-row");
+  const userInp = document.getElementById("auth-login-user");
+
+  if (!rememberedProfiles.length) {
+    selectedSavedUsername = "";
+    wrap?.classList.add("hidden");
+    banner?.classList.add("hidden");
+    userRow?.classList.remove("hidden");
+    return;
+  }
+
+  wrap?.classList.remove("hidden");
+  if (!selectedSavedUsername && userInp?.dataset?.manual !== "1") {
+    selectedSavedUsername = rememberedProfiles[0].username;
+  }
+
+  if (listEl) {
+    listEl.innerHTML = rememberedProfiles
+      .map(
+        (p) => `
+      <div class="auth-saved-card ${p.username === selectedSavedUsername ? "selected" : ""}" data-select-saved="${esc(p.username)}" role="button" tabindex="0">
+        <div class="auth-avatar" style="background:${esc(p.avatar_color || "#163b84")};">${esc(profileInitials(p.display_name || p.username))}</div>
+        <div style="flex:1;min-width:0;">
+          <div style="font-weight:800;font-size:0.86rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(p.display_name || p.username)}</div>
+          <div class="muted" style="font-size:0.74rem;">@${esc(p.username)} • ${p.totp_enabled ? "2FA ✓" : "Saved"}</div>
+        </div>
+        <button class="auth-forget-btn" data-forget-saved="${esc(p.username)}" type="button" title="Forget profile from this device">×</button>
+      </div>
+    `
+      )
+      .join("");
+
+    listEl.querySelectorAll("[data-select-saved]").forEach((card) => {
+      const pick = () => {
+        selectedSavedUsername = card.getAttribute("data-select-saved") || "";
+        if (userInp) delete userInp.dataset.manual;
+        renderGuestLoginPanel();
+        document.getElementById("auth-login-pass")?.focus();
+      };
+      card.addEventListener("click", pick);
+      card.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          pick();
+        }
+      });
+    });
+
+    listEl.querySelectorAll("[data-forget-saved]").forEach((btn) => {
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const uname = btn.getAttribute("data-forget-saved") || "";
+        removeLocalSavedProfile(uname);
+        try {
+          await apiRequest("/api/auth/remembered/forget", {
+            method: "POST",
+            body: JSON.stringify({ username: uname }),
+          });
+        } catch {
+          // Proceed locally if offline
+        }
+        renderGuestLoginPanel();
+        toast(`Removed @${uname} from quick login list (server permanent folder preserved).`);
+      });
+    });
+  }
+
+  const chosen = rememberedProfiles.find((p) => p.username === selectedSavedUsername);
+  if (chosen && banner && userRow && userInp) {
+    userInp.value = chosen.username;
+    userRow.classList.add("hidden");
+    banner.classList.remove("hidden");
+    const av = document.getElementById("auth-selected-avatar");
+    const nm = document.getElementById("auth-selected-name");
+    const sb = document.getElementById("auth-selected-sub");
+    if (av) {
+      av.style.background = chosen.avatar_color || "#163b84";
+      av.textContent = profileInitials(chosen.display_name || chosen.username);
+    }
+    if (nm) nm.textContent = chosen.display_name || chosen.username;
+    if (sb) {
+      sb.textContent = `@${chosen.username} • Permanent folder ready — enter only password${chosen.totp_enabled ? " + 2FA code" : ""}`;
+    }
+  } else {
+    banner?.classList.add("hidden");
+    userRow?.classList.remove("hidden");
+  }
+}
+
 function openAuthModal() {
   const guestPanel = document.getElementById("auth-guest-panel");
   const signedPanel = document.getElementById("auth-signed-in-panel");
   const summaryEl = document.getElementById("auth-user-summary");
   const recBox = document.getElementById("auth-recovery-reveal");
   const recText = document.getElementById("auth-recovery-code-text");
+  const folderEl = document.getElementById("auth-perm-folder-path");
 
   if (authUser) {
     guestPanel.classList.add("hidden");
     signedPanel.classList.remove("hidden");
     const has2fa = Boolean(authUser.totp_enabled);
     summaryEl.innerHTML = `User: <strong>${esc(authUser.username)}</strong> (${esc(authUser.display_name)}) • Isolated Vault ID: <code>${esc(authUser.space_id)}</code> • 2FA: <strong>${has2fa ? "Microsoft Authenticator ACTIVE ✓" : "2FA Pending Activation"}</strong>`;
+    if (folderEl) {
+      folderEl.textContent = authUser.storage_folder || `data/permanent_profiles/${authUser.username}`;
+    }
     const statusLine = document.getElementById("auth-2fa-status-line");
     const bannerEl = document.getElementById("auth-2fa-mandatory-banner");
     const setupBox = document.getElementById("auth-2fa-setup-controls");
@@ -530,9 +711,17 @@ function openAuthModal() {
   } else {
     guestPanel.classList.remove("hidden");
     signedPanel.classList.add("hidden");
+    switchAuthTab(activeAuthTab);
+    renderGuestLoginPanel();
     document.getElementById("auth-2fa-login-step")?.classList.toggle("hidden", !pendingPreAuthToken);
   }
   document.getElementById("auth-modal").classList.remove("hidden");
+  if (!authUser && activeAuthTab === "login") {
+    setTimeout(() => {
+      if (selectedSavedUsername) document.getElementById("auth-login-pass")?.focus();
+      else document.getElementById("auth-login-user")?.focus();
+    }, 40);
+  }
 }
 
 function setupControls() {
@@ -568,7 +757,32 @@ function setupControls() {
     });
   }
 
+  document.getElementById("btn-auth-tab-login")?.addEventListener("click", () => switchAuthTab("login"));
+  document.getElementById("btn-auth-tab-register")?.addEventListener("click", () => switchAuthTab("register"));
+  document.getElementById("btn-auth-tab-recover")?.addEventListener("click", () => switchAuthTab("recover"));
+
+  const useAnotherAccount = () => {
+    selectedSavedUsername = "";
+    const inp = document.getElementById("auth-login-user");
+    if (inp) {
+      inp.dataset.manual = "1";
+      inp.value = "";
+    }
+    renderGuestLoginPanel();
+    inp?.focus();
+  };
+  document.getElementById("btn-auth-use-another")?.addEventListener("click", useAnotherAccount);
+  document.getElementById("btn-auth-switch-account")?.addEventListener("click", useAnotherAccount);
+
+  document.getElementById("auth-login-pass")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") document.getElementById("btn-auth-login")?.click();
+  });
+  document.getElementById("auth-login-totp")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") document.getElementById("btn-auth-login-2fa")?.click();
+  });
+
   document.getElementById("btn-auth-register")?.addEventListener("click", async () => {
+    const rememberDevice = document.getElementById("auth-reg-remember")?.checked ?? true;
     try {
       const res = await apiRequest("/api/auth/register", {
         method: "POST",
@@ -580,16 +794,19 @@ function setupControls() {
           blood_group: document.getElementById("auth-reg-blood").value.trim() || "O+",
           village_or_city: document.getElementById("auth-reg-loc").value.trim() || "India",
           caregiver_phone: document.getElementById("auth-reg-phone").value.trim(),
+          remember_device: rememberDevice,
         }),
       });
       authUser = res.user;
       latestRecoveryCode = res.recovery_code || "";
       latestTotpSetup = res.totp_setup || null;
+      if (rememberDevice) upsertRememberedProfile(res.user);
+      else removeLocalSavedProfile(res.user.username);
       setCurrentSpaceId(res.user.space_id);
       toast(
         latestTotpSetup
-          ? "Profile created! Scan the Microsoft Authenticator QR code below & enter your 6-digit code to lock login."
-          : "Isolated private profile created! Save your recovery code."
+          ? "Profile saved to permanent folder! Scan the Microsoft Authenticator QR below & confirm 6-digit code."
+          : "Isolated private profile saved to permanent folder!"
       );
       openAuthModal();
       await refresh();
@@ -599,12 +816,15 @@ function setupControls() {
   });
 
   document.getElementById("btn-auth-login")?.addEventListener("click", async () => {
+    const rememberDevice = document.getElementById("auth-login-remember")?.checked ?? true;
+    const uname = document.getElementById("auth-login-user").value.trim() || selectedSavedUsername;
     try {
       const res = await apiRequest("/api/auth/login", {
         method: "POST",
         body: JSON.stringify({
-          username: document.getElementById("auth-login-user").value.trim(),
+          username: uname,
           password: document.getElementById("auth-login-pass").value,
+          remember_device: rememberDevice,
         }),
       });
       if (res.requires_2fa && res.pre_auth_token) {
@@ -617,6 +837,8 @@ function setupControls() {
       pendingPreAuthToken = "";
       authUser = res.user;
       latestRecoveryCode = "";
+      if (rememberDevice) upsertRememberedProfile(res.user);
+      else removeLocalSavedProfile(res.user.username);
       setCurrentSpaceId(res.user.space_id);
       document.getElementById("auth-login-pass").value = "";
       document.getElementById("auth-modal").classList.add("hidden");
@@ -629,6 +851,7 @@ function setupControls() {
 
   document.getElementById("btn-auth-login-2fa")?.addEventListener("click", async () => {
     const totp_code = document.getElementById("auth-login-totp")?.value.trim() || "";
+    const rememberDevice = document.getElementById("auth-login-remember")?.checked ?? true;
     if (!pendingPreAuthToken || !totp_code) {
       toast("Enter the 6-digit code from Microsoft Authenticator.");
       return;
@@ -636,11 +859,13 @@ function setupControls() {
     try {
       const res = await apiRequest("/api/auth/login-2fa", {
         method: "POST",
-        body: JSON.stringify({ pre_auth_token: pendingPreAuthToken, totp_code }),
+        body: JSON.stringify({ pre_auth_token: pendingPreAuthToken, totp_code, remember_device: rememberDevice }),
       });
       pendingPreAuthToken = "";
       authUser = res.user;
       latestRecoveryCode = "";
+      if (rememberDevice) upsertRememberedProfile(res.user);
+      else removeLocalSavedProfile(res.user.username);
       setCurrentSpaceId(res.user.space_id);
       document.getElementById("auth-login-pass").value = "";
       document.getElementById("auth-login-totp").value = "";
@@ -651,6 +876,51 @@ function setupControls() {
     } catch (err) {
       toast(err.message);
     }
+  });
+
+  document.getElementById("btn-auth-save-pc-folder")?.addEventListener("click", async () => {
+    try {
+      const backup = await apiRequest("/api/auth/profile-backup");
+      const filename = backup.download_filename || `${authUser?.username || "profile"}-raksha-permanent-profile.json`;
+      const content = JSON.stringify(backup, null, 2);
+      if (typeof window.showDirectoryPicker === "function") {
+        try {
+          const dirHandle = await window.showDirectoryPicker({ mode: "readwrite" });
+          const fileHandle = await dirHandle.getFileHandle(filename, { create: true });
+          const writable = await fileHandle.createWritable();
+          await writable.write(content);
+          await writable.close();
+          toast(`Encrypted profile copy saved directly inside selected PC folder (${filename})!`);
+          return;
+        } catch (fsErr) {
+          if (fsErr?.name === "AbortError") return;
+        }
+      }
+      const blob = new Blob([content], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      a.click();
+      URL.revokeObjectURL(url);
+      toast(`Downloaded encrypted permanent profile backup (${filename}).`);
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  document.getElementById("btn-auth-forget-device")?.addEventListener("click", async () => {
+    if (!authUser?.username) return;
+    removeLocalSavedProfile(authUser.username);
+    try {
+      await apiRequest("/api/auth/remembered/forget", {
+        method: "POST",
+        body: JSON.stringify({ username: authUser.username }),
+      });
+    } catch {
+      // Ignore network errors
+    }
+    toast(`Removed @${authUser.username} from quick login list (your server permanent folder remains safely stored).`);
   });
 
   document.getElementById("btn-auth-2fa-setup")?.addEventListener("click", async () => {
@@ -700,6 +970,9 @@ function setupControls() {
       });
       authUser = res.user;
       latestTotpSetup = null;
+      if (rememberedProfiles.some((p) => p.username === res.user.username)) {
+        upsertRememberedProfile(res.user);
+      }
       document.getElementById("auth-2fa-pw").value = "";
       document.getElementById("auth-2fa-confirm-code").value = "";
       document.getElementById("auth-2fa-qr-panel")?.classList.add("hidden");
@@ -720,6 +993,9 @@ function setupControls() {
         body: JSON.stringify({ password, totp_code }),
       });
       authUser = res.user;
+      if (rememberedProfiles.some((p) => p.username === res.user.username)) {
+        upsertRememberedProfile(res.user);
+      }
       document.getElementById("auth-2fa-dis-pw").value = "";
       document.getElementById("auth-2fa-dis-code").value = "";
       toast(res.message || "2FA disabled.");

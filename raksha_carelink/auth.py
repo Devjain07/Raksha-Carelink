@@ -28,19 +28,29 @@ from .security import (
 
 RESERVED_USERNAMES = {"admin", "root", "system", "demo", "demo-india", "support", "raksha", "null", "undefined"}
 USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{2,29}$")
+_AVATAR_PALETTE = ("#163b84", "#0f766e", "#3730a3", "#9f1239", "#b45309", "#0369a1")
+
+
+def _avatar_color(username: str) -> str:
+    idx = sum(ord(ch) for ch in str(username or "").lower()) % len(_AVATAR_PALETTE)
+    return _AVATAR_PALETTE[idx]
 
 
 class AuthRegistry:
-    """Thread-safe isolated user credential store with PBKDF2-SHA256, lockout, and optional Upstash cloud sync."""
+    """Thread-safe isolated user credential store with PBKDF2-SHA256, permanent folders, and optional Upstash cloud sync."""
 
-    def __init__(self, auth_db_path: str | Path | None = None) -> None:
+    def __init__(self, auth_db_path: str | Path | None = None, profiles_dir: str | Path | None = None) -> None:
         if auth_db_path is not None:
             self.db_path = Path(auth_db_path)
         elif os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"):
             self.db_path = Path("/tmp/raksha_auth_accounts.db")
         else:
-            self.db_path = Path(__file__).resolve().parent.parent / "data" / "raksha_auth_accounts.db"
+            env_dir = (os.environ.get("RAKSHA_PERMANENT_DIR") or "").strip()
+            base_dir = Path(env_dir) if env_dir else (Path(__file__).resolve().parent.parent / "data")
+            self.db_path = base_dir / "raksha_auth_accounts.db"
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.profiles_dir = Path(profiles_dir) if profiles_dir is not None else (self.db_path.parent / "permanent_profiles")
+        self.profiles_dir.mkdir(parents=True, exist_ok=True)
         self._kv_url = (
             os.environ.get("UPSTASH_REDIS_REST_URL")
             or os.environ.get("KV_REST_API_URL")
@@ -155,14 +165,21 @@ class AuthRegistry:
                 if col_name not in cols:
                     conn.execute(f"ALTER TABLE user_accounts ADD COLUMN {col_name} {col_def}")
 
+    def get_user_folder(self, username: str) -> Path:
+        clean = re.sub(r"[^a-z0-9._-]", "", str(username or "").strip().lower()) or "user"
+        return self.profiles_dir / clean
+
     def _public_user(self, row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        clean_usr = str(row["username"])
         return {
             "id": int(row["id"]),
-            "username": str(row["username"]),
+            "username": clean_usr,
             "display_name": str(row["display_name"]),
             "space_id": str(row["space_id"]),
             "token_version": int(row["token_version"]),
             "totp_enabled": bool(int(row["totp_enabled"] or 0)),
+            "avatar_color": _avatar_color(clean_usr),
+            "storage_folder": str(self.get_user_folder(clean_usr)),
             "created_at": str(row["created_at"]),
             "last_login_at": str(row["last_login_at"] or ""),
         }
@@ -171,6 +188,83 @@ class AuthRegistry:
         with self.connect() as conn:
             row = conn.execute("SELECT * FROM user_accounts WHERE id = ?", (int(user_id),)).fetchone()
             return self._public_user(row) if row else None
+
+    def get_account_by_username(self, username: str) -> dict[str, Any] | None:
+        clean = str(username or "").strip().lower()
+        if not USERNAME_RE.fullmatch(clean):
+            return None
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM user_accounts WHERE username = ?", (clean,)).fetchone()
+            return self._public_user(row) if row else None
+
+    def sync_permanent_profile_folder(
+        self,
+        username: str,
+        user_db: Database | None = None,
+        cipher: VaultCipher | None = None,
+    ) -> str:
+        """Persist non-sensitive account identity metadata + encrypted profile details into the user's permanent folder."""
+        clean = str(username or "").strip().lower()
+        if not USERNAME_RE.fullmatch(clean):
+            return ""
+        acct = self.get_account_by_username(clean)
+        if acct is None:
+            return ""
+        folder = self.get_user_folder(clean)
+        folder.mkdir(parents=True, exist_ok=True)
+        meta = {
+            "username": acct["username"],
+            "display_name": acct["display_name"],
+            "avatar_color": acct["avatar_color"],
+            "totp_enabled": acct["totp_enabled"],
+            "folder_path": str(folder),
+            "created_at": acct["created_at"],
+            "last_login_at": acct["last_login_at"],
+            "updated_at": utc_now_iso(),
+        }
+        meta_path = folder / "account_meta.json"
+        tmp_meta = folder / "account_meta.tmp"
+        tmp_meta.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp_meta.replace(meta_path)
+
+        if user_db is not None and cipher is not None:
+            profile_data = user_db.get_bundle().get("profile", {})
+            snapshot = {
+                "username": acct["username"],
+                "space_id": acct["space_id"],
+                "display_name": acct["display_name"],
+                "profile": profile_data,
+                "synced_at": utc_now_iso(),
+            }
+            enc_blob = cipher.encrypt_text(
+                json.dumps(snapshot, ensure_ascii=False),
+                context=f"perm_profile:{acct['username']}",
+            )
+            enc_path = folder / "profile_details.enc"
+            tmp_enc = folder / "profile_details.tmp"
+            tmp_enc.write_text(enc_blob, encoding="utf-8")
+            tmp_enc.replace(enc_path)
+            try:
+                os.chmod(enc_path, 0o600)
+            except OSError:
+                pass
+        return str(folder)
+
+    def read_permanent_profile_backup(self, username: str, cipher: VaultCipher) -> dict[str, Any] | None:
+        """Read and verify the encrypted profile snapshot from a user's permanent folder (authenticated caller only)."""
+        clean = str(username or "").strip().lower()
+        enc_path = self.get_user_folder(clean) / "profile_details.enc"
+        if not enc_path.exists():
+            return None
+        token = enc_path.read_text(encoding="utf-8").strip()
+        raw = cipher.decrypt_text(token, context=f"perm_profile:{clean}")
+        if not raw:
+            return None
+        try:
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else None
+        except ValueError:
+            return None
 
     def is_protected_space(self, space_id: str) -> bool:
         clean = str(space_id or "").strip().upper()
@@ -236,8 +330,13 @@ class AuthRegistry:
         seed.setdefault("full_name", clean_name[:80])
         user_db.initialize_private_user_profile(seed)
         user_db.log_audit("AUTH_GUARD", "REGISTER_PRIVATE_PROFILE", clean_user, "local", "ISOLATED_OK")
+        storage_folder = self.sync_permanent_profile_folder(clean_user, user_db=user_db, cipher=cipher)
 
-        payload: dict[str, Any] = {"user": self._public_user(user_row), "recovery_code": raw_recovery}
+        payload: dict[str, Any] = {
+            "user": self._public_user(user_row),
+            "recovery_code": raw_recovery,
+            "storage_folder": storage_folder,
+        }
         if totp_setup is not None:
             payload["totp_setup"] = totp_setup
         return (

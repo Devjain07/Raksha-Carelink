@@ -159,54 +159,93 @@
         <button id="btn-close-auth" class="btn btn-outline" type="button">Close</button>
       </div>
       <p class="muted" style="margin:0 0 0.85rem;">
-        Create your own encrypted personal profile so other users can never list, search, or access your medical ID, SOS alerts, or scam cases. Protected by PBKDF2-SHA256 (200k), HttpOnly HMAC sessions, 5-attempt lockout, and Microsoft Authenticator 2FA login verification.
+        Your username, encrypted profile details, medical ID &amp; 2FA settings are stored inside an isolated <strong>Permanent Profile Folder</strong> so next time only your password (and 2FA code if active) is needed. Zero cross-user visibility.
       </p>
 
       <div id="auth-guest-panel">
-        <div class="grid-2" style="gap:0.9rem;align-items:start;">
-          <div class="card" style="margin:0;padding:1rem;">
-            <h3 class="card-title" style="margin-bottom:0.55rem;">1. Sign In to Your Profile</h3>
-            <div class="alert-banner ok" style="margin:0 0 0.65rem;padding:0.5rem 0.65rem;font-size:0.8rem;">
-              <strong>Anti-Impersonation 2FA:</strong> When Microsoft Authenticator 2FA is active, nobody can sign in to your profile without your 6-digit Authenticator code — even if they learn your password.
-            </div>
-            <div class="form-row">
-              <input id="auth-login-user" class="input" autocomplete="username" placeholder="Username (e.g. ananya.verma)" />
-              <input id="auth-login-pass" class="input" type="password" autocomplete="current-password" placeholder="Password" />
-            </div>
-            <button id="btn-auth-login" class="btn btn-primary" style="width:100%;" type="button">Unlock My Private Profile</button>
+        <div class="auth-tabs" role="tablist" aria-label="Authentication Mode">
+          <button id="btn-auth-tab-login" class="auth-tab-btn active" type="button" role="tab" aria-selected="true">Sign In (Quick Unlock)</button>
+          <button id="btn-auth-tab-register" class="auth-tab-btn" type="button" role="tab" aria-selected="false">Create Private Profile</button>
+          <button id="btn-auth-tab-recover" class="auth-tab-btn" type="button" role="tab" aria-selected="false">Recover Password</button>
+        </div>
 
-            <div id="auth-2fa-login-step" class="hidden" style="margin-top:0.75rem;padding:0.75rem;border:1px solid var(--primary);border-radius:12px;background:var(--surface-alt);">
-              <div style="font-weight:800;font-size:0.86rem;color:var(--primary);margin-bottom:0.35rem;">Microsoft Authenticator 2FA Required</div>
-              <input id="auth-login-totp" class="input" inputmode="numeric" maxlength="6" placeholder="6-digit Authenticator code" style="margin-bottom:0.45rem;" />
-              <button id="btn-auth-login-2fa" class="btn btn-teal" style="width:100%;" type="button">Verify 2FA &amp; Sign In</button>
+        <div id="auth-pane-login" class="card" style="margin:0;padding:1.05rem;">
+          <div id="auth-saved-wrap" class="hidden" style="margin-bottom:0.9rem;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;margin-bottom:0.45rem;flex-wrap:wrap;">
+              <strong style="font-size:0.88rem;color:var(--primary);">Saved Profiles on This Device — Click to Enter Password Only</strong>
+              <button id="btn-auth-use-another" class="btn btn-outline" style="padding:0.24rem 0.65rem;font-size:0.78rem;min-height:30px;" type="button">Use Another Account</button>
             </div>
-
-            <hr style="border:none;border-top:1px solid var(--border);margin:0.9rem 0;" />
-            <h4 style="margin:0 0 0.45rem;font-size:0.92rem;">Forgot Password? Recover with Backup Code</h4>
-            <div class="form-row" style="gap:0.45rem;">
-              <input id="auth-rec-user" class="input" placeholder="Username" />
-              <input id="auth-rec-code" class="input" placeholder="Recovery Code (RCV-XXXX-XXXX)" />
-              <input id="auth-rec-newpass" class="input" type="password" placeholder="New Strong Password (8+ chars)" />
-            </div>
-            <button id="btn-auth-recover" class="btn btn-outline" style="width:100%;" type="button">Reset Password Safely</button>
+            <div id="auth-saved-list" class="auth-saved-grid"></div>
           </div>
 
-          <div class="card" style="margin:0;padding:1rem;">
-            <h3 class="card-title" style="margin-bottom:0.55rem;">2. Create New Private Profile</h3>
-            <div class="form-row" style="gap:0.5rem;">
-              <input id="auth-reg-user" class="input" autocomplete="username" placeholder="Choose Username (3-30 chars, a-z, 0-9)" />
-              <input id="auth-reg-name" class="input" placeholder="Your Full Name (e.g. Meera Sharma)" />
-              <input id="auth-reg-pass" class="input" type="password" autocomplete="new-password" placeholder="Strong Password (8+ chars, letter + digit)" />
-              <div id="auth-pw-meter" class="muted" style="font-size:0.78rem;font-weight:700;">Strength: Enter 8+ chars with letters &amp; numbers</div>
-              <div class="grid-2" style="gap:0.5rem;">
-                <input id="auth-reg-age" class="input" type="number" placeholder="Age (e.g. 42)" />
-                <input id="auth-reg-blood" class="input" placeholder="Blood Group (e.g. B+)" />
-              </div>
+          <div id="auth-selected-user-banner" class="auth-selected-pill hidden">
+            <div id="auth-selected-avatar" class="auth-avatar"></div>
+            <div style="flex:1;">
+              <div id="auth-selected-name" style="font-weight:900;font-size:0.98rem;"></div>
+              <div id="auth-selected-sub" class="muted" style="font-size:0.8rem;"></div>
+            </div>
+            <button id="btn-auth-switch-account" class="btn btn-outline" style="padding:0.28rem 0.7rem;font-size:0.78rem;min-height:32px;" type="button">Switch</button>
+          </div>
+
+          <div class="alert-banner ok" style="margin:0 0 0.65rem;padding:0.5rem 0.65rem;font-size:0.8rem;">
+            <strong>Anti-Impersonation 2FA:</strong> When Microsoft Authenticator 2FA is active, nobody can sign in to your profile without your 6-digit Authenticator code — even if they learn your password.
+          </div>
+
+          <div class="form-row">
+            <div id="auth-login-user-row">
+              <input id="auth-login-user" class="input" autocomplete="username" placeholder="Username (e.g. ananya.verma)" />
+            </div>
+            <input id="auth-login-pass" class="input" type="password" autocomplete="current-password" placeholder="Enter Your Password to Unlock" />
+          </div>
+
+          <label class="auth-remember-check">
+            <input id="auth-login-remember" type="checkbox" checked />
+            <span>Remember my profile on this device (next time only password needed)</span>
+          </label>
+
+          <button id="btn-auth-login" class="btn btn-primary" style="width:100%;" type="button">Unlock My Private Profile</button>
+
+          <div id="auth-2fa-login-step" class="hidden" style="margin-top:0.75rem;padding:0.75rem;border:1px solid var(--primary);border-radius:12px;background:var(--surface-alt);">
+            <div style="font-weight:800;font-size:0.86rem;color:var(--primary);margin-bottom:0.35rem;">Microsoft Authenticator 2FA Required</div>
+            <input id="auth-login-totp" class="input" inputmode="numeric" maxlength="6" placeholder="6-digit Authenticator code" style="margin-bottom:0.45rem;" />
+            <button id="btn-auth-login-2fa" class="btn btn-teal" style="width:100%;" type="button">Verify 2FA &amp; Sign In</button>
+          </div>
+        </div>
+
+        <div id="auth-pane-register" class="card hidden" style="margin:0;padding:1.05rem;">
+          <h3 class="card-title" style="margin-bottom:0.55rem;">Create New Private Profile (Saved to Permanent Folder)</h3>
+          <div class="grid-2" style="gap:0.55rem;">
+            <input id="auth-reg-user" class="input" autocomplete="username" placeholder="Choose Username (3-30 chars, a-z, 0-9)" />
+            <input id="auth-reg-name" class="input" placeholder="Your Full Name (e.g. Meera Sharma)" />
+          </div>
+          <div class="form-row" style="gap:0.5rem;margin-top:0.55rem;">
+            <input id="auth-reg-pass" class="input" type="password" autocomplete="new-password" placeholder="Strong Password (8+ chars, letter + digit)" />
+            <div id="auth-pw-meter" class="muted" style="font-size:0.78rem;font-weight:700;">Strength: Enter 8+ chars with letters &amp; numbers</div>
+            <div class="grid-2" style="gap:0.5rem;">
+              <input id="auth-reg-age" class="input" type="number" placeholder="Age (e.g. 42)" />
+              <input id="auth-reg-blood" class="input" placeholder="Blood Group (e.g. B+)" />
+            </div>
+            <div class="grid-2" style="gap:0.5rem;">
               <input id="auth-reg-loc" class="input" placeholder="City / Village (e.g. Lucknow)" />
               <input id="auth-reg-phone" class="input" placeholder="Trusted Contact Phone (+91-...)" />
             </div>
-            <button id="btn-auth-register" class="btn btn-teal" style="width:100%;" type="button">Create Isolated Private Profile</button>
           </div>
+          <label class="auth-remember-check">
+            <input id="auth-reg-remember" type="checkbox" checked />
+            <span>Save username &amp; profile in permanent folder + quick login tile on this device</span>
+          </label>
+          <button id="btn-auth-register" class="btn btn-teal" style="width:100%;" type="button">Create Isolated Private Profile</button>
+        </div>
+
+        <div id="auth-pane-recover" class="card hidden" style="margin:0;padding:1.05rem;">
+          <h3 class="card-title" style="margin-bottom:0.5rem;">Recover Password Safely With One-Time Backup Code</h3>
+          <p class="muted" style="margin:0 0 0.6rem;font-size:0.86rem;">Resetting your password invalidates old session tokens while preserving your Permanent Profile Folder, medical records, and Microsoft Authenticator 2FA lock.</p>
+          <div class="form-row" style="gap:0.5rem;">
+            <input id="auth-rec-user" class="input" placeholder="Username" />
+            <input id="auth-rec-code" class="input" placeholder="Recovery Code (RCV-XXXX-XXXX)" />
+            <input id="auth-rec-newpass" class="input" type="password" placeholder="New Strong Password (8+ chars)" />
+          </div>
+          <button id="btn-auth-recover" class="btn btn-outline" style="width:100%;" type="button">Reset Password Safely</button>
         </div>
       </div>
 
@@ -214,6 +253,18 @@
         <div class="alert-banner ok">
           <strong>SIGNED IN TO ISOLATED PERSONAL VAULT</strong>
           <div id="auth-user-summary" style="margin-top:0.25rem;"></div>
+        </div>
+
+        <div class="auth-perm-box">
+          <div>
+            <strong style="font-size:0.9rem;color:var(--primary);">Permanent Profile Storage Folder Active</strong>
+            <div class="muted" style="font-size:0.82rem;margin-top:0.15rem;">Folder: <code id="auth-perm-folder-path">data/permanent_profiles/</code></div>
+            <div class="muted" style="font-size:0.8rem;margin-top:0.15rem;">Username &amp; encrypted profile details auto-sync permanently so next time only your password (and 2FA code if enabled) is needed.</div>
+          </div>
+          <div class="form-inline" style="gap:0.45rem;flex-wrap:wrap;margin-top:0.45rem;">
+            <button id="btn-auth-save-pc-folder" class="btn btn-teal" style="padding:0.4rem 0.8rem;font-size:0.82rem;min-height:36px;" type="button">Save Encrypted Copy to PC Folder</button>
+            <button id="btn-auth-forget-device" class="btn btn-outline" style="padding:0.4rem 0.8rem;font-size:0.82rem;min-height:36px;" type="button">Forget Quick-Login From This Browser</button>
+          </div>
         </div>
 
         <div id="auth-recovery-reveal" class="alert-banner warn hidden">
@@ -263,7 +314,7 @@
         </div>
 
         <div class="form-inline" style="justify-content:space-between;">
-          <button id="btn-auth-logout" class="btn btn-danger" type="button">Lock &amp; Sign Out (Clear Local Cache)</button>
+          <button id="btn-auth-logout" class="btn btn-danger" type="button">Lock &amp; Sign Out (Keep Saved Username for Password-Only Return)</button>
           <button id="btn-close-auth-2" class="btn btn-dark" type="button">Continue Using Profile</button>
         </div>
       </div>

@@ -16,7 +16,33 @@ import time
 import unicodedata
 import urllib.parse
 from collections import defaultdict, deque
+from pathlib import Path
 from typing import Any
+
+_KEYFILE_LOCK = threading.Lock()
+
+
+def _load_or_create_persistent_key(key_dir: Path, filename: str) -> bytes:
+    """Persist a 256-bit cryptographic secret in a permanent folder so vaults & cookies survive server restarts."""
+    with _KEYFILE_LOCK:
+        key_dir.mkdir(parents=True, exist_ok=True)
+        key_path = key_dir / filename
+        if key_path.exists():
+            try:
+                raw_hex = key_path.read_text(encoding="utf-8").strip()
+                if len(raw_hex) == 64:
+                    return bytes.fromhex(raw_hex)
+            except (OSError, ValueError):
+                pass
+        secret = secrets.token_bytes(32)
+        tmp_path = key_path.with_suffix(".tmp")
+        tmp_path.write_text(secret.hex(), encoding="utf-8")
+        tmp_path.replace(key_path)
+        try:
+            os.chmod(key_path, 0o600)
+        except OSError:
+            pass
+        return secret
 
 
 # Signature rules blocking SQLi, XSS, Path Traversal, CMD, SSRF, SSTI/Prototype Pollution, XXE & NoSQLi
@@ -356,7 +382,7 @@ class SlidingWindowRateLimiter:
 class CSRFManager:
     """Stateless HMAC-SHA256 synchronizer CSRF token issuer and validator (serverless-safe)."""
 
-    def __init__(self, secret_key: bytes | None = None) -> None:
+    def __init__(self, secret_key: bytes | None = None, key_dir: Path | None = None) -> None:
         if secret_key is not None:
             self._secret = secret_key
         else:
@@ -370,6 +396,8 @@ class CSRFManager:
                 self._secret = hashlib.sha256(f"raksha-csrf:{env_secret}".encode("utf-8")).digest()
             elif os.environ.get("VERCEL"):
                 self._secret = hashlib.sha256(b"raksha-carelink-vercel-default-hmac-key").digest()
+            elif key_dir is not None:
+                self._secret = _load_or_create_persistent_key(Path(key_dir), "csrf_hmac.key")
             else:
                 self._secret = secrets.token_bytes(32)
 
@@ -534,7 +562,7 @@ def verify_totp_code(
 class VaultCipher:
     """Authenticated at-rest cipher (SHA-256 CTR + HMAC-SHA256 Encrypt-then-MAC) for secrets & confidential documents."""
 
-    def __init__(self, master_secret: bytes | None = None) -> None:
+    def __init__(self, master_secret: bytes | None = None, key_dir: Path | None = None) -> None:
         if master_secret is not None:
             self._master = master_secret
         else:
@@ -550,6 +578,8 @@ class VaultCipher:
                 self._master = hashlib.sha256(f"raksha-vault-master-v1:{env_secret}".encode("utf-8")).digest()
             elif os.environ.get("VERCEL"):
                 self._master = hashlib.sha256(b"raksha-carelink-vercel-vault-master").digest()
+            elif key_dir is not None:
+                self._master = _load_or_create_persistent_key(Path(key_dir), "vault_master.key")
             else:
                 self._master = secrets.token_bytes(32)
 
@@ -597,9 +627,9 @@ class VaultCipher:
 
 
 class SessionTokenManager:
-    """Stateless HMAC-SHA256 signed session, 2FA pre-auth, and Vault-unlock tokens (serverless-safe)."""
+    """Stateless HMAC-SHA256 signed session, 2FA pre-auth, Vault-unlock, and remembered-device tokens."""
 
-    def __init__(self, secret_key: bytes | None = None) -> None:
+    def __init__(self, secret_key: bytes | None = None, key_dir: Path | None = None) -> None:
         if secret_key is not None:
             self._secret = secret_key
         else:
@@ -614,8 +644,67 @@ class SessionTokenManager:
                 self._secret = hashlib.sha256(f"raksha-session-v1:{env_secret}".encode("utf-8")).digest()
             elif os.environ.get("VERCEL"):
                 self._secret = hashlib.sha256(b"raksha-carelink-vercel-session-hmac-key").digest()
+            elif key_dir is not None:
+                self._secret = _load_or_create_persistent_key(Path(key_dir), "session_hmac.key")
             else:
                 self._secret = secrets.token_bytes(32)
+
+    def issue_remembered_profiles(self, profiles: list[dict[str, Any]], ttl_seconds: int = 30 * 86400) -> str:
+        """Sign non-sensitive quick-login profile metadata (username, display name, color, 2FA flag) for trusted-device cookie."""
+        compact: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for item in profiles:
+            usr = str(item.get("username") or item.get("usr") or "").strip().lower()
+            if not usr or usr in seen:
+                continue
+            seen.add(usr)
+            compact.append(
+                {
+                    "usr": usr,
+                    "dn": str(item.get("display_name") or item.get("dn") or usr)[:60],
+                    "col": str(item.get("avatar_color") or item.get("col") or "#163b84")[:16],
+                    "t2": bool(item.get("totp_enabled") if "totp_enabled" in item else item.get("t2")),
+                    "lu": str(item.get("last_login_at") or item.get("lu") or "")[:32],
+                }
+            )
+            if len(compact) >= 8:
+                break
+        payload = {"typ": "remember", "exp": int(time.time()) + ttl_seconds, "items": compact}
+        b64 = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("ascii").rstrip("=")
+        sig = hmac.new(self._secret, b64.encode("utf-8"), hashlib.sha256).hexdigest()
+        return f"{b64}.{sig}"
+
+    def verify_remembered_profiles(self, token: str) -> list[dict[str, Any]]:
+        """Decode and authenticate trusted-device remembered profile list."""
+        if not token or "." not in token:
+            return []
+        b64, sig = token.split(".", 1)
+        expected = hmac.new(self._secret, b64.encode("utf-8"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected, sig):
+            return []
+        try:
+            padded = b64 + "=" * (-len(b64) % 4)
+            data = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+            if not isinstance(data, dict) or str(data.get("typ")) != "remember":
+                return []
+            if int(data.get("exp", 0)) < int(time.time()):
+                return []
+            items = data.get("items")
+            if not isinstance(items, list):
+                return []
+            return [
+                {
+                    "username": str(i.get("usr", "")).strip().lower(),
+                    "display_name": str(i.get("dn", "")),
+                    "avatar_color": str(i.get("col", "#163b84")),
+                    "totp_enabled": bool(i.get("t2")),
+                    "last_login_at": str(i.get("lu", "")),
+                }
+                for i in items
+                if isinstance(i, dict) and str(i.get("usr", "")).strip()
+            ]
+        except Exception:
+            return []
 
     def issue_session(
         self,
