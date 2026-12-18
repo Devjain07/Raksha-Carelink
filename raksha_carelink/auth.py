@@ -1,0 +1,290 @@
+"""Cryptographic Multi-User Account Registry & Anti-IDOR Isolation Store."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import secrets
+import sqlite3
+import urllib.error
+import urllib.request
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+from .db import Database, get_database_for_space, utc_now_iso
+from .security import hash_password, validate_password_strength, verify_password
+
+RESERVED_USERNAMES = {"admin", "root", "system", "demo", "demo-india", "support", "raksha", "null", "undefined"}
+USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{2,29}$")
+
+
+class AuthRegistry:
+    """Thread-safe isolated user credential store with PBKDF2-SHA256, lockout, and optional Upstash cloud sync."""
+
+    def __init__(self, auth_db_path: str | Path | None = None) -> None:
+        if auth_db_path is not None:
+            self.db_path = Path(auth_db_path)
+        elif os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"):
+            self.db_path = Path("/tmp/raksha_auth_accounts.db")
+        else:
+            self.db_path = Path(__file__).resolve().parent.parent / "data" / "raksha_auth_accounts.db"
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._kv_url = (
+            os.environ.get("UPSTASH_REDIS_REST_URL")
+            or os.environ.get("KV_REST_API_URL")
+            or ""
+        ).rstrip("/")
+        self._kv_token = (
+            os.environ.get("UPSTASH_REDIS_REST_TOKEN")
+            or os.environ.get("KV_REST_API_TOKEN")
+            or ""
+        ).strip()
+        if not self.db_path.exists():
+            self.cloud_pull()
+        self._init_schema()
+
+    def _kv_key(self) -> str:
+        return "raksha_auth_accounts_v1"
+
+    def cloud_pull(self) -> bool:
+        if not self._kv_url or not self._kv_token:
+            return False
+        req = urllib.request.Request(
+            f"{self._kv_url}/get/{self._kv_key()}",
+            headers={"Authorization": f"Bearer {self._kv_token}"},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                b64 = data.get("result")
+                if isinstance(b64, str) and len(b64) > 100:
+                    tmp = self.db_path.with_suffix(".db.tmp")
+                    tmp.write_bytes(base64.b64decode(b64))
+                    tmp.replace(self.db_path)
+                    return True
+        except (urllib.error.URLError, ValueError, TimeoutError, OSError):
+            return False
+        return False
+
+    def cloud_push(self) -> bool:
+        if not self._kv_url or not self._kv_token or not self.db_path.exists():
+            return False
+        b64 = base64.b64encode(self.db_path.read_bytes()).decode("ascii")
+        payload = json.dumps(["SET", self._kv_key(), b64]).encode("utf-8")
+        req = urllib.request.Request(
+            self._kv_url,
+            data=payload,
+            headers={"Authorization": f"Bearer {self._kv_token}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                return resp.status == 200
+        except (urllib.error.URLError, TimeoutError, OSError):
+            return False
+
+    @contextmanager
+    def connect(self, sync_cloud: bool = False) -> Iterator[sqlite3.Connection]:
+        if sync_cloud and self._kv_url and self._kv_token:
+            self.cloud_pull()
+        conn = sqlite3.connect(self.db_path, timeout=15.0)
+        conn.row_factory = sqlite3.Row
+        committed = False
+        try:
+            yield conn
+            conn.commit()
+            committed = True
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+            if sync_cloud and committed and self._kv_url and self._kv_token:
+                self.cloud_push()
+
+    def _init_schema(self) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS user_accounts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username TEXT NOT NULL UNIQUE,
+                    display_name TEXT NOT NULL,
+                    space_id TEXT NOT NULL UNIQUE,
+                    pw_salt TEXT NOT NULL,
+                    pw_hash TEXT NOT NULL,
+                    recovery_salt TEXT NOT NULL,
+                    recovery_hash TEXT NOT NULL,
+                    token_version INTEGER NOT NULL DEFAULT 1,
+                    failed_logins INTEGER NOT NULL DEFAULT 0,
+                    locked_until TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    last_login_at TEXT NOT NULL DEFAULT ''
+                );
+                """
+            )
+
+    def _public_user(self, row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": int(row["id"]),
+            "username": str(row["username"]),
+            "display_name": str(row["display_name"]),
+            "space_id": str(row["space_id"]),
+            "token_version": int(row["token_version"]),
+            "created_at": str(row["created_at"]),
+            "last_login_at": str(row["last_login_at"] or ""),
+        }
+
+    def get_account_by_id(self, user_id: int) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM user_accounts WHERE id = ?", (int(user_id),)).fetchone()
+            return self._public_user(row) if row else None
+
+    def is_protected_space(self, space_id: str) -> bool:
+        clean = str(space_id or "").strip().upper()
+        if clean.startswith("USR-"):
+            return True
+        with self.connect() as conn:
+            row = conn.execute("SELECT id FROM user_accounts WHERE UPPER(space_id) = ?", (clean,)).fetchone()
+            return row is not None
+
+    def register_user(
+        self,
+        username: str,
+        password: str,
+        display_name: str,
+        default_db: Database,
+        profile_seed: dict[str, Any] | None = None,
+    ) -> tuple[bool, str, int, dict[str, Any]]:
+        clean_user = str(username or "").strip().lower()
+        if not USERNAME_RE.fullmatch(clean_user) or clean_user in RESERVED_USERNAMES:
+            return False, "Username must be 3-30 lowercase letters, digits, '.', '_', or '-'.", 400, {}
+
+        ok_pw, pw_msg = validate_password_strength(password)
+        if not ok_pw:
+            return False, pw_msg, 400, {}
+
+        clean_name = str(display_name or "").strip() or clean_user
+        now = utc_now_iso()
+        space_id = f"USR-{secrets.token_hex(6).upper()}"
+        pw_salt, pw_hash = hash_password(password)
+        raw_recovery = f"RCV-{secrets.token_hex(2).upper()}-{secrets.token_hex(2).upper()}"
+        rec_salt, rec_hash = hash_password(raw_recovery)
+
+        with self.connect(sync_cloud=True) as conn:
+            if conn.execute("SELECT id FROM user_accounts WHERE username = ?", (clean_user,)).fetchone():
+                return False, "An account with that username already exists.", 409, {}
+            while conn.execute("SELECT id FROM user_accounts WHERE space_id = ?", (space_id,)).fetchone():
+                space_id = f"USR-{secrets.token_hex(6).upper()}"
+            cur = conn.execute(
+                """
+                INSERT INTO user_accounts (
+                    username, display_name, space_id, pw_salt, pw_hash,
+                    recovery_salt, recovery_hash, token_version, failed_logins, locked_until, created_at, last_login_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, '', ?, ?)
+                """,
+                (clean_user, clean_name[:80], space_id, pw_salt, pw_hash, rec_salt, rec_hash, now, now),
+            )
+            user_row = conn.execute("SELECT * FROM user_accounts WHERE id = ?", (int(cur.lastrowid),)).fetchone()
+
+        # Provision an isolated personal database free of any other user's or demo's medical/scam data
+        user_db = get_database_for_space(space_id, default_db)
+        seed = dict(profile_seed or {})
+        seed.setdefault("full_name", clean_name[:80])
+        user_db.initialize_private_user_profile(seed)
+        user_db.log_audit("AUTH_GUARD", "REGISTER_PRIVATE_PROFILE", clean_user, "local", "ISOLATED_OK")
+
+        return (
+            True,
+            "Private isolated profile created!",
+            201,
+            {"user": self._public_user(user_row), "recovery_code": raw_recovery},
+        )
+
+    def login_user(self, username: str, password: str) -> tuple[bool, str, int, dict[str, Any]]:
+        clean_user = str(username or "").strip().lower()
+        pw = str(password or "")
+        if not clean_user or not pw:
+            return False, "Username and password are required.", 400, {}
+
+        with self.connect(sync_cloud=True) as conn:
+            row = conn.execute("SELECT * FROM user_accounts WHERE username = ?", (clean_user,)).fetchone()
+            if row is None:
+                return False, "Invalid username or password.", 401, {}
+
+            now_dt = datetime.now(timezone.utc)
+            locked_until = str(row["locked_until"] or "")
+            if locked_until:
+                try:
+                    if datetime.fromisoformat(locked_until) > now_dt:
+                        return False, "Account temporarily locked due to repeated failed logins. Try again in 5 minutes.", 429, {}
+                except ValueError:
+                    pass
+
+            if not verify_password(pw, row["pw_salt"], row["pw_hash"]):
+                fails = int(row["failed_logins"] or 0) + 1
+                new_lock = (now_dt + timedelta(minutes=5)).replace(microsecond=0).isoformat() if fails >= 5 else ""
+                conn.execute(
+                    "UPDATE user_accounts SET failed_logins = ?, locked_until = ? WHERE id = ?",
+                    (fails, new_lock, row["id"]),
+                )
+                msg = (
+                    "Too many failed attempts. Account locked for 5 minutes."
+                    if fails >= 5
+                    else f"Invalid username or password ({fails}/5 attempts)."
+                )
+                return False, msg, 429 if fails >= 5 else 401, {}
+
+            now_iso = utc_now_iso()
+            conn.execute(
+                "UPDATE user_accounts SET failed_logins = 0, locked_until = '', last_login_at = ? WHERE id = ?",
+                (now_iso, row["id"]),
+            )
+            updated = conn.execute("SELECT * FROM user_accounts WHERE id = ?", (row["id"],)).fetchone()
+            return True, "Signed in to private profile.", 200, {"user": self._public_user(updated)}
+
+    def recover_password(self, username: str, recovery_code: str, new_password: str) -> tuple[bool, str, int, dict[str, Any]]:
+        clean_user = str(username or "").strip().lower()
+        code = str(recovery_code or "").strip().upper()
+        ok_pw, pw_msg = validate_password_strength(new_password)
+        if not ok_pw:
+            return False, pw_msg, 400, {}
+
+        with self.connect(sync_cloud=True) as conn:
+            row = conn.execute("SELECT * FROM user_accounts WHERE username = ?", (clean_user,)).fetchone()
+            if row is None or not verify_password(code, row["recovery_salt"], row["recovery_hash"]):
+                return False, "Invalid username or recovery code.", 403, {}
+
+            pw_salt, pw_hash = hash_password(new_password)
+            next_rec = f"RCV-{secrets.token_hex(2).upper()}-{secrets.token_hex(2).upper()}"
+            rec_salt, rec_hash = hash_password(next_rec)
+            conn.execute(
+                """
+                UPDATE user_accounts
+                SET pw_salt = ?, pw_hash = ?, recovery_salt = ?, recovery_hash = ?,
+                    token_version = token_version + 1, failed_logins = 0, locked_until = ''
+                WHERE id = ?
+                """,
+                (pw_salt, pw_hash, rec_salt, rec_hash, row["id"]),
+            )
+            return True, "Password reset complete. Save your new recovery code safely.", 200, {"recovery_code": next_rec}
+
+    def change_password(self, user_id: int, current_password: str, new_password: str) -> tuple[bool, str, int]:
+        ok_pw, pw_msg = validate_password_strength(new_password)
+        if not ok_pw:
+            return False, pw_msg, 400
+        with self.connect(sync_cloud=True) as conn:
+            row = conn.execute("SELECT * FROM user_accounts WHERE id = ?", (int(user_id),)).fetchone()
+            if row is None or not verify_password(current_password, row["pw_salt"], row["pw_hash"]):
+                return False, "Current password is incorrect.", 403
+            pw_salt, pw_hash = hash_password(new_password)
+            conn.execute(
+                "UPDATE user_accounts SET pw_salt = ?, pw_hash = ?, token_version = token_version + 1 WHERE id = ?",
+                (pw_salt, pw_hash, row["id"]),
+            )
+            return True, "Password changed and older sessions invalidated.", 200

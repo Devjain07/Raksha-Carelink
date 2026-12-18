@@ -511,12 +511,17 @@ body.high-contrast .site-header { background: #111827; }
   background: var(--surface);
   color: var(--text);
   border-radius: 22px;
+  border: 1px solid var(--border);
   max-width: 680px;
   width: 100%;
   padding: 1.5rem;
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.35);
   max-height: 92vh;
   overflow-y: auto;
+}
+
+.modal-card.modal-wide {
+  max-width: 820px;
 }
 
 .toast-container {
@@ -677,6 +682,7 @@ body.high-contrast .site-header { background: #111827; }
 .assistant-card {
   background: var(--surface);
   color: var(--text);
+  border: 1px solid var(--border);
   border-radius: 22px;
   max-width: 760px;
   width: 100%;
@@ -685,6 +691,16 @@ body.high-contrast .site-header { background: #111827; }
   flex-direction: column;
   padding: 1.15rem;
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.35);
+}
+
+body.high-contrast .assistant-fab,
+body.high-contrast .chip-btn.accent {
+  background: var(--primary);
+  color: #000000;
+}
+
+body.high-contrast .asst-user .asst-bubble {
+  color: #000000;
 }
 
 .assistant-header {

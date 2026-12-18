@@ -32,13 +32,14 @@ export function isSpeaking() {
 export function getVoicePrefs() {
   try {
     return {
-      rate: 0.98,
-      pitch: 1.02,
+      rate: 0.96,
+      pitch: 1.06,
+      genderPref: "female",
       voiceName: "",
       ...JSON.parse(localStorage.getItem(VOICE_PREF_KEY) || "{}"),
     };
   } catch {
-    return { rate: 0.98, pitch: 1.02, voiceName: "" };
+    return { rate: 0.96, pitch: 1.06, genderPref: "female", voiceName: "" };
   }
 }
 
@@ -64,27 +65,34 @@ function scoreVoice(voice, targetLang) {
   const baseWant = want.split("-")[0];
   let score = 0;
 
-  if (vLang === want) score += 55;
-  else if (vLang.startsWith(`${baseWant}-`) || vLang === baseWant) score += 35;
+  if (vLang === want) score += 60;
+  else if (vLang.startsWith(`${baseWant}-`) || vLang === baseWant) score += 38;
   else if (baseWant === "en" && vLang.startsWith("en")) score += 25;
   else return -100;
 
   // Strongly prefer neural / natural / Google / Microsoft Online voices
-  if (name.includes("natural") || name.includes("neural") || name.includes("wavenet")) score += 120;
+  if (name.includes("natural") || name.includes("neural") || name.includes("wavenet")) score += 130;
   if (name.includes("online")) score += 45;
-  if (name.includes("google")) score += 85;
+  if (name.includes("google")) score += 90;
   if (!voice.localService) score += 25;
 
-  // Warm, clear English-India / Hindi / natural English voices
-  const preferredNames = [
-    "neerja", "prabhat", "swara", "madhur", "heera", "rishi", "veena", "lekha",
-    "aria", "jenny", "sonia", "libby", "ava", "emma", "samantha", "karen", "serena", "daniel",
+  // Strongly prioritize clear natural female voices for warm accessibility
+  const femaleNaturalNames = [
+    "neerja", "swara", "heera", "veena", "lekha", "kalpana", "aditi", "kajal", "raveena",
+    "aria", "jenny", "sonia", "libby", "ava", "emma", "michelle", "clara", "natasha",
+    "samantha", "karen", "serena", "tessa", "moira", "fiona", "zira", "susan", "female",
   ];
-  if (preferredNames.some((p) => name.includes(p))) score += 40;
+  const maleNames = [
+    "prabhat", "madhur", "hemant", "rishi", "david", "mark", "guy", "george",
+    "daniel", "ryan", "christopher", "eric", "steffan", "liam", "male",
+  ];
+  if (femaleNaturalNames.some((p) => name.includes(p))) score += 110;
+  if (maleNames.some((m) => name.includes(m))) score -= 95;
+  if (baseWant === "hi" && name.includes("google")) score += 50; // Google हिन्दी default is female
 
   // Penalize legacy robotic synthesizers
-  if (name.includes("espeak") || name.includes("festival") || name.includes("mbrola")) score -= 80;
-  if (voice.default) score += 6;
+  if (name.includes("espeak") || name.includes("festival") || name.includes("mbrola")) score -= 120;
+  if (voice.default) score += 4;
 
   return score;
 }
@@ -229,8 +237,8 @@ export function speakText(text, lang = "en-IN", options = {}) {
     notifyState();
 
     const prefs = getVoicePrefs();
-    const rate = Number(options.rate || prefs.rate || 0.98);
-    const pitch = Number(options.pitch || prefs.pitch || 1.02);
+    const rate = Number(options.rate || prefs.rate || 0.96);
+    const pitch = Number(options.pitch || prefs.pitch || 1.06);
 
     const speakNext = () => {
       if (!activeSpeaking || !activeQueue.length) {

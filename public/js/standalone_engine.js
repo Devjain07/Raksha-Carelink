@@ -18,11 +18,18 @@ function storeKeyForSpace(spaceId) {
 }
 
 const WAF_RULES = [
-  ["SQL_INJECTION", /(\bunion\b\s+\bselect\b|\bdrop\b\s+\btable\b|'\s*or\s*'?\d+'?\s*=\s*'?\d+|;\s*--|\bsleep\s*\()/i],
-  ["XSS_INJECTION", /(<\s*script\b|javascript\s*:|\bon(?:error|load|click)\s*=|<\s*iframe\b|document\.cookie)/i],
-  ["PATH_TRAVERSAL", /(\.\.\/|\.\.\\|%2e%2e|\/etc\/passwd)/i],
-  ["CMD_INJECTION", /(;\s*(?:rm|cat|curl|wget|bash|sh)\b|`[^`]+`|\$\([^)]+\))/i],
+  ["SQL_INJECTION", /(\bunion\b\s+\bselect\b|\bdrop\b\s+\btable\b|'\s*or\s*'?\d+'?\s*=\s*'?\d+|;\s*--|\bsleep\s*\(|\bwaitfor\s+delay\b|\binformation_schema\b)/i],
+  ["XSS_INJECTION", /(<\s*script\b|javascript\s*:|vbscript\s*:|data\s*:\s*text\/html|\bon(?:error|load|click|mouseover|focus)\s*=|<\s*(?:iframe|object|embed)\b|document\.cookie|\beval\s*\()/i],
+  ["PATH_TRAVERSAL", /(\.\.\/|\.\.\\|%2e%2e|%252e%252e|\/etc\/passwd|\/proc\/self\/environ|\.git\/config)/i],
+  ["CMD_INJECTION", /(;\s*(?:rm|cat|curl|wget|bash|sh|whoami|id|python)\b|`[^`]+`|\$\([^)]+\))/i],
+  ["SSRF_PROBE", /(169\.254\.169\.254|metadata\.google\.internal|\b(?:file|gopher|dict|ldap):\/\/)/i],
+  ["SSTI_PROTOTYPE_POLLUTION", /(__proto__|constructor\s*\.\s*prototype|\{\{[^}]*(?:\*|config|self|__class__)[^}]*\}\}|<%\s*=)/i],
+  ["XXE_XML_INJECTION", /(<!DOCTYPE\b|<!ENTITY\b|SYSTEM\s+["'](?:file|http|ftp):\/\/)/i],
+  ["NOSQL_INJECTION", /['"]?\$(?:ne|gt|gte|lt|lte|where|regex|exists|in|nin)['"]?\s*:/i],
 ];
+
+const AUTH_STORE_KEY = "raksha_carelink_standalone_auth_v1";
+const AUTH_SESS_KEY = "raksha_carelink_standalone_sess_v1";
 
 const HELPLINES = [
   { number: "112", name: "Universal Emergency", hindi: "आपातकालीन सेवा", desc: "Police, Fire & General Emergency" },
@@ -613,7 +620,21 @@ function saveState(st, spaceId = "DEMO-INDIA") {
   localStorage.setItem(storeKeyForSpace(spaceId), JSON.stringify(st));
 }
 
-function checkWafClient(text) {
+function checkWafClient(text, bodyObj = null) {
+  if (bodyObj && typeof bodyObj === "object") {
+    const prev = String(bodyObj.screenshot_preview || "");
+    if (prev && prev.toLowerCase().startsWith("data:")) {
+      const okMime = ["data:image/png;base64,", "data:image/jpeg;base64,", "data:image/jpg;base64,", "data:image/webp;base64,"].some((p) =>
+        prev.toLowerCase().startsWith(p)
+      );
+      if (!okMime || prev.length > 2000000) {
+        const err = new Error("Blocked by RakshaCareLink Security Firewall (MALWARE_UPLOAD_GUARD)");
+        err.status = 403;
+        err.payload = { rule: "MALWARE_UPLOAD_GUARD", incident_ref: `WAF-${Math.random().toString(16).slice(2, 10).toUpperCase()}` };
+        throw err;
+      }
+    }
+  }
   for (const [rule, pat] of WAF_RULES) {
     if (pat.test(String(text || ""))) {
       const err = new Error(`Blocked by RakshaCareLink Security Firewall (${rule})`);
@@ -621,6 +642,40 @@ function checkWafClient(text) {
       err.payload = { rule, incident_ref: `WAF-${Math.random().toString(16).slice(2, 10).toUpperCase()}` };
       throw err;
     }
+  }
+}
+
+function loadAuthAccountsClient() {
+  try {
+    return JSON.parse(localStorage.getItem(AUTH_STORE_KEY) || "[]");
+  } catch {
+    return [];
+  }
+}
+
+function saveAuthAccountsClient(list) {
+  localStorage.setItem(AUTH_STORE_KEY, JSON.stringify(list));
+}
+
+function getAuthSessionClient() {
+  try {
+    const raw = (typeof sessionStorage !== "undefined" ? sessionStorage.getItem(AUTH_SESS_KEY) : null) || localStorage.getItem(AUTH_SESS_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function setAuthSessionClient(sess) {
+  try {
+    const store = typeof sessionStorage !== "undefined" ? sessionStorage : localStorage;
+    if (sess) store.setItem(AUTH_SESS_KEY, JSON.stringify(sess));
+    else {
+      if (typeof sessionStorage !== "undefined") sessionStorage.removeItem(AUTH_SESS_KEY);
+      localStorage.removeItem(AUTH_SESS_KEY);
+    }
+  } catch {
+    // Ignore storage error
   }
 }
 
@@ -642,11 +697,133 @@ export function buildClientFhir(ref) {
 export function handleStandaloneRequest(path, method = "GET", bodyObj = null, spaceOverride = null) {
   const [pathname, queryStr = ""] = path.split("?");
   const params = new URLSearchParams(queryStr);
-  const spaceId = sanitizeSpace(spaceOverride || params.get("space") || bodyObj?.space_id || "DEMO-INDIA");
-  const st = loadState(spaceId);
+  const rawSpaceReq = spaceOverride || params.get("space") || bodyObj?.space_id || "";
+  const activeSess = getAuthSessionClient();
+  const spaceId = sanitizeSpace(
+    !rawSpaceReq || String(rawSpaceReq).toUpperCase() === "MY"
+      ? (activeSess?.space_id || "DEMO-INDIA")
+      : rawSpaceReq
+  );
 
-  if (bodyObj) checkWafClient(JSON.stringify(bodyObj));
+  if (bodyObj) checkWafClient(JSON.stringify(bodyObj), bodyObj);
   checkWafClient(queryStr);
+
+  if (method === "GET" && pathname === "/api/auth/me") {
+    return activeSess ? { authenticated: true, user: activeSess } : { authenticated: false, user: null };
+  }
+
+  if (method === "POST" && pathname === "/api/auth/register") {
+    const username = String(bodyObj?.username || "").trim().toLowerCase();
+    const password = String(bodyObj?.password || "");
+    if (!/^[a-z0-9][a-z0-9._-]{2,29}$/.test(username)) {
+      const err = new Error("Username must be 3-30 lowercase letters, digits, '.', '_', or '-'.");
+      err.status = 400;
+      throw err;
+    }
+    if (password.length < 8 || !/[A-Za-z]/.test(password) || !/[\d\W_]/.test(password)) {
+      const err = new Error("Password must be 8+ characters with a letter and a number or symbol.");
+      err.status = 400;
+      throw err;
+    }
+    const accounts = loadAuthAccountsClient();
+    if (accounts.some((a) => a.username === username)) {
+      const err = new Error("An account with that username already exists.");
+      err.status = 409;
+      throw err;
+    }
+    const newSpace = `USR-${Math.random().toString(16).slice(2, 8).toUpperCase()}${Math.random().toString(16).slice(2, 8).toUpperCase()}`.slice(0, 16);
+    const pwSalt = Math.random().toString(16).slice(2, 18);
+    const recCode = `RCV-${Math.random().toString(16).slice(2, 6).toUpperCase()}-${Math.random().toString(16).slice(2, 6).toUpperCase()}`;
+    const recSalt = Math.random().toString(16).slice(2, 18);
+    const acct = {
+      id: Date.now(),
+      username,
+      display_name: String(bodyObj?.full_name || bodyObj?.display_name || username).trim(),
+      space_id: newSpace,
+      pw_salt: pwSalt,
+      pw_hash: hashClientPin(password, pwSalt),
+      rec_salt: recSalt,
+      rec_hash: hashClientPin(recCode, recSalt),
+      failed_logins: 0,
+      locked_until: "",
+      created_at: nowIso(),
+    };
+    accounts.push(acct);
+    saveAuthAccountsClient(accounts);
+
+    // Provision isolated personal state with zero Kamla Devi demo PII
+    const isolated = defaultState();
+    isolated.scam_scans = [];
+    isolated.sos_events = [];
+    isolated.referrals = [];
+    isolated.recovery_plans = [];
+    isolated.recovery_logs = [];
+    isolated.recovery_vitals = [];
+    isolated.telemetry_pings = [];
+    isolated.threat_blocklist = [];
+    isolated.profile = {
+      full_name: acct.display_name,
+      age: Number(bodyObj?.age || 35),
+      gender: String(bodyObj?.gender || "Other"),
+      blood_group: String(bodyObj?.blood_group || "O+"),
+      abha_id: String(bodyObj?.abha_id || "Pending ABHA Link"),
+      pmjay_eligible: 1,
+      village_or_city: String(bodyObj?.village_or_city || "India"),
+      allergies: ["None reported"],
+      chronic_conditions: ["None reported"],
+      trusted_contacts: [{ name: "Trusted Contact", relation: "Primary", phone: String(bodyObj?.caregiver_phone || "Not set") }],
+      emergency_note: `Private isolated profile for ${acct.display_name}.`,
+    };
+    saveState(isolated, newSpace);
+    const pubUser = { id: acct.id, username: acct.username, display_name: acct.display_name, space_id: newSpace };
+    setAuthSessionClient(pubUser);
+    return { authenticated: true, user: pubUser, recovery_code: recCode, message: "Private isolated profile created!" };
+  }
+
+  if (method === "POST" && pathname === "/api/auth/login") {
+    const username = String(bodyObj?.username || "").trim().toLowerCase();
+    const password = String(bodyObj?.password || "");
+    const accounts = loadAuthAccountsClient();
+    const acct = accounts.find((a) => a.username === username);
+    if (!acct) {
+      const err = new Error("Invalid username or password.");
+      err.status = 401;
+      throw err;
+    }
+    if (acct.locked_until && new Date(acct.locked_until).getTime() > Date.now()) {
+      const err = new Error("Account temporarily locked due to repeated failed logins.");
+      err.status = 429;
+      throw err;
+    }
+    if (hashClientPin(password, acct.pw_salt) !== acct.pw_hash) {
+      acct.failed_logins = Number(acct.failed_logins || 0) + 1;
+      if (acct.failed_logins >= 5) acct.locked_until = nowIso(5);
+      saveAuthAccountsClient(accounts);
+      const err = new Error(`Invalid username or password (${acct.failed_logins}/5 attempts).`);
+      err.status = acct.failed_logins >= 5 ? 429 : 401;
+      throw err;
+    }
+    acct.failed_logins = 0;
+    acct.locked_until = "";
+    saveAuthAccountsClient(accounts);
+    const pubUser = { id: acct.id, username: acct.username, display_name: acct.display_name, space_id: acct.space_id };
+    setAuthSessionClient(pubUser);
+    return { authenticated: true, user: pubUser, message: "Signed in to private profile." };
+  }
+
+  if (method === "POST" && pathname === "/api/auth/logout") {
+    setAuthSessionClient(null);
+    return { authenticated: false, logged_out: true };
+  }
+
+  // Strict Anti-IDOR enforcement in offline mode too
+  if (spaceId.startsWith("USR-") && (!activeSess || activeSess.space_id !== spaceId)) {
+    const err = new Error("Access denied: This personal profile is private and locked to its authenticated owner.");
+    err.status = 403;
+    throw err;
+  }
+
+  const st = loadState(spaceId);
 
   if (method === "GET" && pathname === "/api/bundle") {
     const fired = evaluateExpiredCheckinsClient(st);
@@ -691,6 +868,11 @@ export function handleStandaloneRequest(path, method = "GET", bodyObj = null, sp
 
   if (method === "POST" && pathname === "/api/workspaces/create") {
     let code = sanitizeSpace(bodyObj?.space_id);
+    if (code.startsWith("USR-")) {
+      const err = new Error("Protected private profile codes (USR-*) cannot be claimed via workspace creation.");
+      err.status = 403;
+      throw err;
+    }
     if (code === "DEMO-INDIA") {
       code = `FAM-${Math.floor(1000 + Math.random() * 9000)}`;
     }
@@ -724,11 +906,12 @@ export function handleStandaloneRequest(path, method = "GET", bodyObj = null, sp
 
   if (method === "GET" && pathname === "/api/security/status") {
     return {
-      waf_rules_count: WAF_RULES.length,
-      waf_categories: WAF_RULES.map((r) => r[0]),
-      rate_limiter: { general_per_min: 180, sensitive_per_min: 40 },
+      waf_rules_count: WAF_RULES.length + 1,
+      waf_categories: [...WAF_RULES.map((r) => r[0]), "MALWARE_UPLOAD_GUARD"],
+      rate_limiter: { general_per_min: 180, sensitive_per_min: 40, auth_per_min: 12, quarantine_threshold: 10 },
       headers_enforced: ["Content-Security-Policy", "X-Frame-Options", "Strict-Transport-Security", "X-Content-Type-Options"],
-      csrf_protection: "HMAC-SHA256 + SameSite=Strict Cookie",
+      csrf_protection: "HMAC-SHA256 + SameSite=Strict Cookie + Origin Check",
+      profile_isolation: "Salted SHA-256 + Isolated Local Vault + Anti-IDOR Guard",
       audit_chain: { valid: true, checked_entries: st.audit_logs.length, head_hash: st.audit_logs[0]?.entry_hash || "OK" },
       recent_audit_logs: st.audit_logs,
     };

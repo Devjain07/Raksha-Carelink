@@ -248,6 +248,31 @@ class RakshaCareLinkEngineTests(unittest.TestCase):
           if (!chat2.actions.some((a) => a.type === 'set_lang' && a.lang === 'hi')) {
             throw new Error('Expected assistant Hindi action');
           }
+          const reg = h('/api/auth/register', 'POST', { username: 'meera.offline', password: 'StrongPass99!', full_name: 'Meera Devi' });
+          if (!reg.authenticated || !reg.user.space_id.startsWith('USR-')) throw new Error('Expected private standalone registration');
+          const meeraBundle = h('/api/bundle', 'GET');
+          if (meeraBundle.profile.full_name !== 'Meera Devi' || meeraBundle.scam_scans.length !== 0) {
+            throw new Error('Expected isolated personal bundle with zero demo PII');
+          }
+          h('/api/auth/logout', 'POST', {});
+          let blockedIdor = false;
+          try {
+            h(`/api/bundle?space=${reg.user.space_id}`, 'GET');
+          } catch (e) {
+            if (e.status === 403) blockedIdor = true;
+          }
+          if (!blockedIdor) throw new Error('Expected 403 anti-IDOR after logout in standalone mode');
+
+          globalThis.window = {
+            speechSynthesis: {
+              getVoices: () => [
+                { name: 'Microsoft Prabhat Online (Natural) - English (India)', lang: 'en-IN', localService: false },
+                { name: 'Microsoft Neerja Online (Natural) - English (India)', lang: 'en-IN', localService: false },
+                { name: 'Microsoft Madhur Online (Natural) - Hindi (India)', lang: 'hi-IN', localService: false },
+                { name: 'Microsoft Swara Online (Natural) - Hindi (India)', lang: 'hi-IN', localService: false },
+              ],
+            },
+          };
           Promise.all([
             import('./public/js/voice.js'),
           ]).then(([voice]) => {
@@ -255,7 +280,10 @@ class RakshaCareLinkEngineTests(unittest.TestCase):
             if (!spoken.includes('178 over 102') || !spoken.includes('oxygen level')) {
               throw new Error('Expected humanized speech normalization: ' + spoken);
             }
-            const best = voice.pickBestVoice('en-IN');
+            const bestEn = voice.pickBestVoice('en-IN');
+            const bestHi = voice.pickBestVoice('hi-IN');
+            if (!bestEn || !bestEn.name.includes('Neerja')) throw new Error('Expected female voice Neerja, got ' + bestEn?.name);
+            if (!bestHi || !bestHi.name.includes('Swara')) throw new Error('Expected female voice Swara, got ' + bestHi?.name);
             const brief = voice.buildWorkspaceSpeechBrief(b1, 'raksha', 'en');
             if (!brief.includes('Kamla Devi')) throw new Error('Expected workspace brief');
             console.log('STANDALONE_JS_OK');
@@ -795,6 +823,170 @@ class RakshaCareLinkSecurityAndApiTests(unittest.TestCase):
             web_res = json.loads(web_raw.decode("utf-8"))
             self.assertIn("antiplatelet medication", web_res["reply"])
             self.assertTrue(any(c["url"] == "https://en.wikipedia.org/wiki/Clopidogrel" for c in web_res["citations"]))
+
+    def test_multi_user_profile_isolation_and_enhanced_firewall(self) -> None:
+        # 1. Helper for a second isolated user session
+        def make_client() -> tuple[http.cookiejar.CookieJar, urllib.request.OpenerDirector, str]:
+            cj = http.cookiejar.CookieJar()
+            op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+            with op.open(f"http://127.0.0.1:{self.port}/api/security/csrf", timeout=5) as resp:
+                tok = json.loads(resp.read().decode("utf-8"))["csrf_token"]
+            return cj, op, tok
+
+        def call_as(op: urllib.request.OpenerDirector, tok: str, path: str, method: str = "GET", payload: dict | None = None) -> tuple[int, dict, dict[str, str]]:
+            data = json.dumps(payload).encode("utf-8") if payload is not None else None
+            hdrs: dict[str, str] = {}
+            if payload is not None:
+                hdrs["Content-Type"] = "application/json"
+            if method in ("POST", "PATCH"):
+                hdrs["X-CSRF-Token"] = tok
+            req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=data, headers=hdrs, method=method)
+            try:
+                with op.open(req, timeout=5) as resp:
+                    return resp.status, json.loads(resp.read().decode("utf-8")), dict(resp.headers)
+            except urllib.error.HTTPError as err:
+                raw = err.read()
+                rhdrs = dict(err.headers)
+                err.close()
+                return err.code, json.loads(raw.decode("utf-8")) if raw else {}, rhdrs
+
+        _, op_a, tok_a = make_client()
+        _, op_b, tok_b = make_client()
+        _, op_anon, tok_anon = make_client()
+
+        # Weak password rejected
+        st, _, _ = call_as(op_a, tok_a, "/api/auth/register", "POST", {"username": "meera.s", "password": "password", "full_name": "Meera Sharma"})
+        self.assertEqual(st, 400)
+
+        # User A registers isolated profile
+        st, reg_a, _ = call_as(
+            op_a,
+            tok_a,
+            "/api/auth/register",
+            "POST",
+            {"username": "meera.s", "password": "StrongPass99!", "full_name": "Meera Sharma", "blood_group": "AB+", "age": 52},
+        )
+        self.assertEqual(st, 201)
+        space_a = reg_a["user"]["space_id"]
+        rec_a = reg_a["recovery_code"]
+        self.assertTrue(space_a.startswith("USR-"))
+        self.assertTrue(rec_a.startswith("RCV-"))
+
+        # User A sees ONLY Meera Sharma and zero Kamla Devi demo data
+        st, bun_a, _ = call_as(op_a, tok_a, "/api/bundle")
+        self.assertEqual(st, 200)
+        self.assertEqual(bun_a["profile"]["full_name"], "Meera Sharma")
+        self.assertEqual(len(bun_a["scam_scans"]), 0)
+        call_as(op_a, tok_a, "/api/sos", "POST", {"silent_mode": True, "location_label": "Meera Secret Home"})
+
+        # User B registers completely separate isolated profile
+        st, reg_b, _ = call_as(
+            op_b,
+            tok_b,
+            "/api/auth/register",
+            "POST",
+            {"username": "rajesh.k", "password": "RajeshPass42!", "full_name": "Rajesh Kumar", "blood_group": "O-"},
+        )
+        self.assertEqual(st, 201)
+        space_b = reg_b["user"]["space_id"]
+        self.assertNotEqual(space_a, space_b)
+
+        st, bun_b, _ = call_as(op_b, tok_b, "/api/bundle")
+        self.assertEqual(st, 200)
+        self.assertEqual(bun_b["profile"]["full_name"], "Rajesh Kumar")
+        self.assertEqual(len(bun_b["sos_events"]), 0)
+
+        # Anti-IDOR checks: User B, anonymous user, and workspace creation CANNOT touch User A's USR-* vault
+        st, _, _ = call_as(op_b, tok_b, f"/api/bundle?space={space_a}")
+        self.assertEqual(st, 403)
+        st, _, _ = call_as(op_b, tok_b, f"/api/sos?space={space_a}", "POST", {"location_label": "Hijack"})
+        self.assertEqual(st, 403)
+        st, _, _ = call_as(op_anon, tok_anon, f"/api/bundle?space={space_a}")
+        self.assertEqual(st, 403)
+        st, _, _ = call_as(op_anon, tok_anon, "/api/workspaces/create", "POST", {"space_id": space_a})
+        self.assertEqual(st, 403)
+        st, _, _ = call_as(op_a, tok_a, "/api/pairing-qr.svg")
+        self.assertEqual(st, 403)
+
+        # Password recovery rotates password + invalidates older session cookies
+        st, _, _ = call_as(op_anon, tok_anon, "/api/auth/recover", "POST", {"username": "meera.s", "recovery_code": rec_a, "new_password": "NewStrong77!"})
+        self.assertEqual(st, 200)
+        st, _, _ = call_as(op_a, tok_a, f"/api/bundle?space={space_a}")
+        self.assertEqual(st, 403)
+
+        # Re-login with new password works; 5 bad logins trigger 429 lockout on fresh client
+        st, _, _ = call_as(op_a, tok_a, "/api/auth/login", "POST", {"username": "meera.s", "password": "NewStrong77!"})
+        self.assertEqual(st, 200)
+        _, op_brute, tok_brute = make_client()
+        got_429 = False
+        for _ in range(6):
+            st_b, _, _ = call_as(op_brute, tok_brute, "/api/auth/login", "POST", {"username": "rajesh.k", "password": "WrongPassword99"})
+            if st_b == 429:
+                got_429 = True
+                break
+        self.assertTrue(got_429)
+
+        # 2. Enhanced Firewall & Anti-Malware Upload Guard (on fresh server with higher quarantine threshold)
+        tmp2 = tempfile.TemporaryDirectory()
+        fw_srv = create_server(
+            host="127.0.0.1",
+            port=0,
+            db_path=Path(tmp2.name) / "fw.db",
+            public_dir=PUBLIC_DIR,
+            quarantine_threshold=3,
+        )
+        fw_thread = threading.Thread(target=fw_srv.serve_forever, daemon=True)
+        fw_thread.start()
+        try:
+            cj_f = http.cookiejar.CookieJar()
+            op_f = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj_f))
+            with op_f.open(f"http://127.0.0.1:{fw_srv.server_port}/api/security/csrf", timeout=5) as r:
+                tok_f = json.loads(r.read().decode("utf-8"))["csrf_token"]
+
+            def fw_post(payload: dict) -> tuple[int, dict[str, str]]:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{fw_srv.server_port}/api/scams/classify",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-CSRF-Token": tok_f},
+                    method="POST",
+                )
+                try:
+                    with op_f.open(req, timeout=5) as resp:
+                        return resp.status, dict(resp.headers)
+                except urllib.error.HTTPError as err:
+                    hdrs = dict(err.headers)
+                    err.close()
+                    return err.code, hdrs
+
+            # Valid 1x1 PNG upload passes cleanly
+            valid_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+            st_ok, _ = fw_post({"content": "Normal clinic receipt", "screenshot_preview": f"data:image/png;base64,{valid_png_b64}"})
+            self.assertEqual(st_ok, 201)
+
+            # Strike 1: Fake SVG XSS upload -> MALWARE_UPLOAD_GUARD
+            st1, h1 = fw_post({"content": "test", "screenshot_preview": "data:image/svg+xml;base64,PHN2Zz4="})
+            self.assertEqual(st1, 403)
+            self.assertEqual(h1.get("X-WAF-Blocked"), "MALWARE_UPLOAD_GUARD")
+
+            # Strike 2: PE .exe executable (MZ header) disguised as PNG -> MALWARE_UPLOAD_GUARD
+            mz_b64 = "TVqQAAMAAAAEAAAA//8AALgAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            st2, h2 = fw_post({"content": "test", "screenshot_preview": f"data:image/png;base64,{mz_b64}"})
+            self.assertEqual(st2, 403)
+            self.assertEqual(h2.get("X-WAF-Blocked"), "MALWARE_UPLOAD_GUARD")
+
+            # Strike 3: SSRF internal metadata probe -> triggers 3-strike IP Quarantine
+            st3, h3 = fw_post({"content": "http://169.254.169.254/latest/meta-data"})
+            self.assertEqual(st3, 403)
+            self.assertEqual(h3.get("X-WAF-Blocked"), "SSRF_PROBE")
+
+            # Next clean request from quarantined IP is automatically blocked by Adaptive Firewall
+            st_q, hq = fw_post({"content": "Normal message after attack"})
+            self.assertEqual(st_q, 403)
+            self.assertEqual(hq.get("X-WAF-Blocked"), "FIREWALL_IP_QUARANTINE")
+        finally:
+            fw_srv.shutdown()
+            fw_srv.server_close()
+            tmp2.cleanup()
 
     def test_multi_family_workspaces_and_telemetry_isolation(self) -> None:
         self._fetch_csrf()

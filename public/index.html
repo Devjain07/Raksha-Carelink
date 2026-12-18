@@ -28,6 +28,7 @@
         <span id="rt-clock" class="status-pill waf" title="Live Mobile Real-Time Sync">--:--:--</span>
         <span id="waf-pill" class="status-pill waf" title="Web Application Firewall, CSRF & CSP Active">WAF + CSP</span>
         <span id="net-badge" class="status-pill online">Online</span>
+        <button id="btn-auth" class="chip-btn" type="button" title="Sign In or Create Your Private Isolated Profile">Private Profiles</button>
         <button id="btn-space" class="chip-btn accent" type="button" title="Switch or Pair Family/Clinic Workspace">Space: DEMO-INDIA</button>
         <button id="btn-lang" class="chip-btn" type="button">EN / हिन्दी</button>
         <button id="btn-font" class="chip-btn" type="button">A+</button>
@@ -145,6 +146,87 @@
     </div>
   </div>
 
+  <!-- Private Multi-User Profile Vault Modal -->
+  <div id="auth-modal" class="modal-backdrop hidden no-print" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
+    <div class="modal-card modal-wide">
+      <div class="card-header" style="margin-bottom:0.5rem;">
+        <div>
+          <span class="badge badge-ok">ZERO CROSS-USER VISIBILITY • ANTI-IDOR ISOLATED</span>
+          <h2 id="auth-modal-title" style="margin:0.3rem 0 0;">Private Personal Profiles &amp; Account Guard</h2>
+        </div>
+        <button id="btn-close-auth" class="btn btn-outline" type="button">Close</button>
+      </div>
+      <p class="muted" style="margin:0 0 0.85rem;">
+        Create your own encrypted personal profile so other users can never list, search, or access your medical ID, SOS alerts, or scam cases. Protected by PBKDF2-SHA256 (200k), HttpOnly HMAC sessions, and 5-attempt lockout.
+      </p>
+
+      <div id="auth-guest-panel">
+        <div class="grid-2" style="gap:0.9rem;align-items:start;">
+          <div class="card" style="margin:0;padding:1rem;">
+            <h3 class="card-title" style="margin-bottom:0.55rem;">1. Sign In to Your Profile</h3>
+            <div class="form-row">
+              <input id="auth-login-user" class="input" autocomplete="username" placeholder="Username (e.g. ananya.verma)" />
+              <input id="auth-login-pass" class="input" type="password" autocomplete="current-password" placeholder="Password" />
+            </div>
+            <button id="btn-auth-login" class="btn btn-primary" style="width:100%;" type="button">Unlock My Private Profile</button>
+
+            <hr style="border:none;border-top:1px solid var(--border);margin:0.9rem 0;" />
+            <h4 style="margin:0 0 0.45rem;font-size:0.92rem;">Forgot Password? Recover with Backup Code</h4>
+            <div class="form-row" style="gap:0.45rem;">
+              <input id="auth-rec-user" class="input" placeholder="Username" />
+              <input id="auth-rec-code" class="input" placeholder="Recovery Code (RCV-XXXX-XXXX)" />
+              <input id="auth-rec-newpass" class="input" type="password" placeholder="New Strong Password (8+ chars)" />
+            </div>
+            <button id="btn-auth-recover" class="btn btn-outline" style="width:100%;" type="button">Reset Password Safely</button>
+          </div>
+
+          <div class="card" style="margin:0;padding:1rem;">
+            <h3 class="card-title" style="margin-bottom:0.55rem;">2. Create New Private Profile</h3>
+            <div class="form-row" style="gap:0.5rem;">
+              <input id="auth-reg-user" class="input" autocomplete="username" placeholder="Choose Username (3-30 chars, a-z, 0-9)" />
+              <input id="auth-reg-name" class="input" placeholder="Your Full Name (e.g. Meera Sharma)" />
+              <input id="auth-reg-pass" class="input" type="password" autocomplete="new-password" placeholder="Strong Password (8+ chars, letter + digit)" />
+              <div id="auth-pw-meter" class="muted" style="font-size:0.78rem;font-weight:700;">Strength: Enter 8+ chars with letters &amp; numbers</div>
+              <div class="grid-2" style="gap:0.5rem;">
+                <input id="auth-reg-age" class="input" type="number" placeholder="Age (e.g. 42)" />
+                <input id="auth-reg-blood" class="input" placeholder="Blood Group (e.g. B+)" />
+              </div>
+              <input id="auth-reg-loc" class="input" placeholder="City / Village (e.g. Lucknow)" />
+              <input id="auth-reg-phone" class="input" placeholder="Trusted Contact Phone (+91-...)" />
+            </div>
+            <button id="btn-auth-register" class="btn btn-teal" style="width:100%;" type="button">Create Isolated Private Profile</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="auth-signed-in-panel" class="hidden">
+        <div class="alert-banner ok">
+          <strong>SIGNED IN TO ISOLATED PERSONAL VAULT</strong>
+          <div id="auth-user-summary" style="margin-top:0.25rem;"></div>
+        </div>
+
+        <div id="auth-recovery-reveal" class="alert-banner warn hidden">
+          <strong>SAVE YOUR ONE-TIME RECOVERY CODE (SHOWN ONCE):</strong>
+          <div style="margin-top:0.35rem;font-size:1.05rem;"><code id="auth-recovery-code-text"></code></div>
+        </div>
+
+        <div class="card" style="margin:0.75rem 0;padding:1rem;background:var(--surface-alt);">
+          <h4 style="margin:0 0 0.5rem;">Rotate Password &amp; Invalidate Older Sessions</h4>
+          <div class="grid-2" style="gap:0.5rem;">
+            <input id="auth-chg-cur" class="input" type="password" placeholder="Current Password" />
+            <input id="auth-chg-new" class="input" type="password" placeholder="New Strong Password" />
+          </div>
+          <button id="btn-auth-chgpw" class="btn btn-primary" style="margin-top:0.55rem;" type="button">Update Password</button>
+        </div>
+
+        <div class="form-inline" style="justify-content:space-between;">
+          <button id="btn-auth-logout" class="btn btn-danger" type="button">Lock &amp; Sign Out (Clear Local Cache)</button>
+          <button id="btn-close-auth-2" class="btn btn-dark" type="button">Continue Using Profile</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Floating Virtual Assistant Trigger -->
   <button id="btn-assistant-fab" class="assistant-fab no-print" type="button" aria-label="Open Raksha Mitra Virtual Assistant">
     Ask Raksha Mitra AI
@@ -171,7 +253,7 @@
         <select id="asst-voice-select" class="select" style="width:auto;min-width:160px;padding:0.35rem 0.6rem;font-size:0.8rem;" aria-label="Select Natural Read Aloud Voice"></select>
         <select id="asst-rate-select" class="select" style="width:auto;padding:0.35rem 0.55rem;font-size:0.8rem;" aria-label="Speech Speed">
           <option value="0.88">0.88x Slow/Clear</option>
-          <option value="0.98" selected>0.98x Natural</option>
+          <option value="0.96" selected>0.96x Natural Female</option>
           <option value="1.12">1.12x Brisk</option>
         </select>
         <button id="asst-test-voice" class="chip-btn" type="button">Test Voice</button>

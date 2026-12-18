@@ -87,7 +87,7 @@ export function initAssistantWidget(getCtx) {
     const voices = listVoicesForLang(langCode);
     const prefs = getVoicePrefs();
     voiceSelectEl.innerHTML =
-      `<option value="">Auto Best Natural Voice</option>` +
+      `<option value="">Auto Best Natural Female Voice</option>` +
       voices
         .slice(0, 14)
         .map(
@@ -96,7 +96,7 @@ export function initAssistantWidget(getCtx) {
         )
         .join("");
     if (rateSelectEl) {
-      rateSelectEl.value = String(prefs.rate || 0.98);
+      rateSelectEl.value = String(prefs.rate || 0.96);
     }
   };
 

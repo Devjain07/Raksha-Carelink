@@ -80,13 +80,13 @@ APP_FEATURE_GUIDE: dict[str, dict[str, Any]] = {
         "keywords": ("ice", "fhir", "abha", "abdm", "medical id", "ehr", "allergy", "qr", "print"),
     },
     "security": {
-        "title": "Enterprise OWASP WAF, CSRF & Zero-Knowledge Vault",
+        "title": "Enterprise OWASP WAF, Private User Isolation & Zero-Knowledge Vault",
         "summary": (
-            "Defends every request with an in-process WAF (blocking SQLi, XSS, Path Traversal, Command Injection), stateless HMAC-SHA256 CSRF protection with SameSite=Strict HttpOnly cookies, "
-            "sliding-window rate limiting (180/min general, 40/min sensitive), strict CSP/HSTS/X-Frame-Options headers, a tamper-evident SHA-256 hash-chained audit trail, "
-            "and a client-side PBKDF2 + AES-256-GCM Zero-Knowledge Vault."
+            "Defends every request with an 11-category WAF & Anti-Malware Shield (SQLi, XSS, Path Traversal, CMD, SSRF, SSTI/Prototype Pollution, XXE, NoSQLi, Malware/Polyglot Upload Guard, CRLF Header Guard, JSON DoS limit) "
+            "plus adaptive IP Threat Quarantine, PBKDF2-SHA256 (200k) Multi-User Private Profiles with HttpOnly HMAC sessions and Strict Anti-IDOR Isolation (zero cross-user access), "
+            "stateless HMAC-SHA256 CSRF + Origin check, rate limiting, strict CSP/HSTS, SHA-256 hash-chained audit logs, and PBKDF2 + AES-256-GCM Zero-Knowledge Vault."
         ),
-        "keywords": ("waf", "csrf", "csp", "audit", "chain", "vault", "aes", "pbkdf2", "owasp", "rate limit", "security"),
+        "keywords": ("waf", "csrf", "csp", "audit", "chain", "vault", "aes", "pbkdf2", "owasp", "rate limit", "security", "firewall", "virus", "malware", "account", "login", "register", "private profile", "idor"),
     },
 }
 

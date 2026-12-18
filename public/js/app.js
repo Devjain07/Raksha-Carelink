@@ -8,6 +8,7 @@ import {
   getOfflineQueue,
   loadPairingQrSvg,
   onRealtimeBroadcast,
+  purgePrivateBrowserCache,
   setCurrentSpaceId,
 } from "./api.js";
 import { initAssistantWidget } from "./assistant_view.js";
@@ -31,6 +32,7 @@ const netBadge = document.getElementById("net-badge");
 const wafPill = document.getElementById("waf-pill");
 const rtClock = document.getElementById("rt-clock");
 const btnSpace = document.getElementById("btn-space");
+const btnAuth = document.getElementById("btn-auth");
 const syncBanner = document.getElementById("sync-banner");
 const toastBox = document.getElementById("toast-container");
 
@@ -41,6 +43,8 @@ if (!["home", "monitor", "raksha", "referral", "recovery", "emergency", "securit
 
 let currentLang = localStorage.getItem("rc_lang") || "en";
 let currentBundle = null;
+let authUser = null;
+let latestRecoveryCode = "";
 let sosTimer = null;
 let autoBeaconTimer = null;
 let pollCounter = 0;
@@ -149,8 +153,13 @@ function updateNetStatus() {
 }
 
 function updateSpaceBadge() {
+  const spaceId = currentBundle?.workspace_id || getCurrentSpaceId();
   if (btnSpace) {
-    btnSpace.textContent = `Space: ${currentBundle?.workspace_id || getCurrentSpaceId()}`;
+    btnSpace.textContent = authUser ? `Vault: ${spaceId}` : `Space: ${spaceId}`;
+  }
+  if (btnAuth) {
+    btnAuth.textContent = authUser ? `Locked: ${authUser.display_name}` : "Private Profiles";
+    btnAuth.classList.toggle("active", Boolean(authUser));
   }
 }
 
@@ -265,6 +274,7 @@ async function renderCurrentView() {
   if (!currentBundle) return;
   const ctx = {
     lang: currentLang,
+    authUser,
     toast,
     setMode,
     refresh,
@@ -278,6 +288,7 @@ async function renderCurrentView() {
     maskHoldId: (id) => addMaskedId("hold", id),
     openProfileModal,
     openWorkspaceModal,
+    openAuthModal,
     toggleAutoBeacon,
     isAutoBeaconEnabled,
   };
@@ -291,6 +302,24 @@ async function renderCurrentView() {
   else await renderEmergencyView(root, currentBundle, ctx);
 }
 
+async function syncAuthSession() {
+  try {
+    const me = await apiRequest("/api/auth/me");
+    if (me?.authenticated && me.user) {
+      authUser = me.user;
+      setCurrentSpaceId(me.user.space_id);
+    } else {
+      authUser = null;
+      if (getCurrentSpaceId().startsWith("USR-")) {
+        setCurrentSpaceId("DEMO-INDIA");
+      }
+    }
+  } catch {
+    authUser = null;
+  }
+  updateSpaceBadge();
+}
+
 async function refresh(options = {}) {
   try {
     currentBundle = await apiRequest("/api/bundle");
@@ -301,6 +330,17 @@ async function refresh(options = {}) {
       await renderCurrentView();
     }
   } catch (err) {
+    if (err.status === 403 && getCurrentSpaceId().startsWith("USR-")) {
+      const old = getCurrentSpaceId();
+      purgePrivateBrowserCache(old);
+      authUser = null;
+      setCurrentSpaceId("DEMO-INDIA");
+      updateSpaceBadge();
+      toast("Private profile locked — please sign in to unlock.");
+      currentBundle = await apiRequest("/api/bundle");
+      if (!options.skipRender) await renderCurrentView();
+      return;
+    }
     root.innerHTML = `<div class="alert-banner danger">Failed to load RakshaCareLink: ${esc(err.message)}</div>`;
   }
 }
@@ -412,6 +452,11 @@ function openProfileModal() {
 
 function openWorkspaceModal() {
   const spaceId = getCurrentSpaceId();
+  if (spaceId.startsWith("USR-")) {
+    openAuthModal();
+    toast("Personal USR-* profiles are strictly private to your account.");
+    return;
+  }
   document.getElementById("ws-join-code").value = spaceId === "DEMO-INDIA" ? "" : spaceId;
   document.getElementById("ws-share-link").value = `${window.location.origin}/?space=${encodeURIComponent(spaceId)}`;
   document.getElementById("workspace-modal").classList.remove("hidden");
@@ -419,6 +464,30 @@ function openWorkspaceModal() {
     const box = document.getElementById("ws-qr-box");
     if (box) box.innerHTML = svg;
   });
+}
+
+function openAuthModal() {
+  const guestPanel = document.getElementById("auth-guest-panel");
+  const signedPanel = document.getElementById("auth-signed-in-panel");
+  const summaryEl = document.getElementById("auth-user-summary");
+  const recBox = document.getElementById("auth-recovery-reveal");
+  const recText = document.getElementById("auth-recovery-code-text");
+
+  if (authUser) {
+    guestPanel.classList.add("hidden");
+    signedPanel.classList.remove("hidden");
+    summaryEl.innerHTML = `User: <strong>${esc(authUser.username)}</strong> (${esc(authUser.display_name)}) • Isolated Vault ID: <code>${esc(authUser.space_id)}</code>`;
+    if (latestRecoveryCode) {
+      recBox.classList.remove("hidden");
+      recText.textContent = latestRecoveryCode;
+    } else {
+      recBox.classList.add("hidden");
+    }
+  } else {
+    guestPanel.classList.remove("hidden");
+    signedPanel.classList.add("hidden");
+  }
+  document.getElementById("auth-modal").classList.remove("hidden");
 }
 
 function setupControls() {
@@ -429,6 +498,126 @@ function setupControls() {
   if (btnSpace) {
     btnSpace.addEventListener("click", openWorkspaceModal);
   }
+  if (btnAuth) {
+    btnAuth.addEventListener("click", openAuthModal);
+  }
+  document.getElementById("btn-close-auth")?.addEventListener("click", () => {
+    document.getElementById("auth-modal").classList.add("hidden");
+  });
+  document.getElementById("btn-close-auth-2")?.addEventListener("click", () => {
+    document.getElementById("auth-modal").classList.add("hidden");
+  });
+
+  const regPassEl = document.getElementById("auth-reg-pass");
+  const pwMeterEl = document.getElementById("auth-pw-meter");
+  if (regPassEl && pwMeterEl) {
+    regPassEl.addEventListener("input", () => {
+      const v = regPassEl.value;
+      const ok = v.length >= 8 && /[A-Za-z]/.test(v) && /[\d\W_]/.test(v);
+      pwMeterEl.textContent = !v
+        ? "Strength: Enter 8+ chars with letters & numbers"
+        : ok
+        ? "Strength: Strong PBKDF2-ready password ✓"
+        : "Strength: Weak — use 8+ chars with letters AND a number/symbol";
+      pwMeterEl.style.color = ok ? "var(--ok)" : "var(--danger)";
+    });
+  }
+
+  document.getElementById("btn-auth-register")?.addEventListener("click", async () => {
+    try {
+      const res = await apiRequest("/api/auth/register", {
+        method: "POST",
+        body: JSON.stringify({
+          username: document.getElementById("auth-reg-user").value.trim(),
+          full_name: document.getElementById("auth-reg-name").value.trim(),
+          password: document.getElementById("auth-reg-pass").value,
+          age: Number(document.getElementById("auth-reg-age").value || 35),
+          blood_group: document.getElementById("auth-reg-blood").value.trim() || "O+",
+          village_or_city: document.getElementById("auth-reg-loc").value.trim() || "India",
+          caregiver_phone: document.getElementById("auth-reg-phone").value.trim(),
+        }),
+      });
+      authUser = res.user;
+      latestRecoveryCode = res.recovery_code || "";
+      setCurrentSpaceId(res.user.space_id);
+      toast("Isolated private profile created! Save your recovery code.");
+      openAuthModal();
+      await refresh();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  document.getElementById("btn-auth-login")?.addEventListener("click", async () => {
+    try {
+      const res = await apiRequest("/api/auth/login", {
+        method: "POST",
+        body: JSON.stringify({
+          username: document.getElementById("auth-login-user").value.trim(),
+          password: document.getElementById("auth-login-pass").value,
+        }),
+      });
+      authUser = res.user;
+      latestRecoveryCode = "";
+      setCurrentSpaceId(res.user.space_id);
+      document.getElementById("auth-login-pass").value = "";
+      document.getElementById("auth-modal").classList.add("hidden");
+      toast(`Welcome back, ${res.user.display_name}!`);
+      await refresh();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  document.getElementById("btn-auth-logout")?.addEventListener("click", async () => {
+    const oldSpace = getCurrentSpaceId();
+    try {
+      await apiRequest("/api/auth/logout", { method: "POST", body: "{}" });
+    } catch {
+      // Proceed with local lock even offline
+    }
+    purgePrivateBrowserCache(oldSpace);
+    authUser = null;
+    latestRecoveryCode = "";
+    setCurrentSpaceId("DEMO-INDIA");
+    document.getElementById("auth-modal").classList.add("hidden");
+    toast("Private profile locked & local cache cleared.");
+    await refresh();
+  });
+
+  document.getElementById("btn-auth-recover")?.addEventListener("click", async () => {
+    try {
+      const res = await apiRequest("/api/auth/recover", {
+        method: "POST",
+        body: JSON.stringify({
+          username: document.getElementById("auth-rec-user").value.trim(),
+          recovery_code: document.getElementById("auth-rec-code").value.trim(),
+          new_password: document.getElementById("auth-rec-newpass").value,
+        }),
+      });
+      toast(`Password reset! New recovery code: ${res.recovery_code}`);
+      document.getElementById("auth-rec-newpass").value = "";
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  document.getElementById("btn-auth-chgpw")?.addEventListener("click", async () => {
+    try {
+      const res = await apiRequest("/api/auth/change-password", {
+        method: "POST",
+        body: JSON.stringify({
+          current_password: document.getElementById("auth-chg-cur").value,
+          new_password: document.getElementById("auth-chg-new").value,
+        }),
+      });
+      document.getElementById("auth-chg-cur").value = "";
+      document.getElementById("auth-chg-new").value = "";
+      toast(res.message || "Password updated!");
+    } catch (err) {
+      toast(err.message);
+    }
+  });
   document.getElementById("btn-close-ws").addEventListener("click", () => {
     document.getElementById("workspace-modal").classList.add("hidden");
   });
@@ -627,5 +816,5 @@ function setupControls() {
 setupControls();
 ensureCsrfToken().catch(() => {});
 setMode(currentMode);
-refresh();
+syncAuthSession().then(() => refresh());
 startRealtimeTelemetry();

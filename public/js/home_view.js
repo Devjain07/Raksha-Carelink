@@ -25,10 +25,12 @@ export function renderHomeView(container, bundle, ctx) {
           <button class="btn btn-primary btn-lg" data-nav="raksha" type="button">Check Scam / Offline SOS</button>
           <button class="btn btn-teal btn-lg" data-nav="monitor" type="button">Live Mobile Monitor</button>
           <button class="btn btn-dark btn-lg" data-nav="referral" type="button">PHC → Hospital &amp; 108 Beds</button>
+          <button class="btn btn-outline btn-lg" id="home-auth-btn" type="button">${ctx.authUser ? "My Private Vault" : "Private Profile Sign In"}</button>
           <button class="btn btn-outline btn-lg" id="home-setup-btn" type="button">Personalize Profile</button>
-          <button class="btn btn-outline btn-lg" id="home-space-btn" type="button">Pair Phone / Private Space</button>
+          <button class="btn btn-outline btn-lg" id="home-space-btn" type="button">Pair Phone / Family Space</button>
         </div>
         <div class="muted">
+          ${ctx.authUser ? `<span class="badge badge-ok">PRIVATE ISOLATED ACCOUNT</span> ` : `<span class="badge badge-info">OPEN WORKSPACE</span> `}
           Workspace: <strong>${esc(bundle.workspace_id || "DEMO-INDIA")}</strong> • Profile: <strong>${esc(profile.full_name)}</strong> (${esc(profile.age)}y, Blood ${esc(profile.blood_group)}, ABHA ${esc(profile.abha_id)})
         </div>
       </div>
@@ -126,6 +128,10 @@ export function renderHomeView(container, bundle, ctx) {
     btn.addEventListener("click", () => ctx.setMode(btn.getAttribute("data-nav")));
   });
   document.getElementById("home-setup-btn").addEventListener("click", ctx.openProfileModal);
+  const homeAuthBtn = document.getElementById("home-auth-btn");
+  if (homeAuthBtn && ctx.openAuthModal) {
+    homeAuthBtn.addEventListener("click", ctx.openAuthModal);
+  }
   const spaceBtn = document.getElementById("home-space-btn");
   if (spaceBtn && ctx.openWorkspaceModal) {
     spaceBtn.addEventListener("click", ctx.openWorkspaceModal);

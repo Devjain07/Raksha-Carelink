@@ -433,6 +433,74 @@ class Database:
                 conn.execute(f"DELETE FROM {table}")
             self._insert_seed_data(conn)
 
+    def initialize_private_user_profile(self, profile_data: dict[str, Any]) -> None:
+        """Isolate a private user's personal database by replacing demo PII/records with their own clean profile."""
+        now = utc_now_iso()
+        full_name = str(profile_data.get("full_name", "Private User")).strip() or "Private User"
+        age = max(1, min(120, int(profile_data.get("age") or 35)))
+        gender = str(profile_data.get("gender", "Other")).strip() or "Other"
+        blood_group = str(profile_data.get("blood_group", "O+")).strip() or "O+"
+        abha_id = str(profile_data.get("abha_id", "")).strip() or "Pending ABHA Link"
+        loc = str(profile_data.get("village_or_city", "India")).strip() or "India"
+        allergies = profile_data.get("allergies") or ["None reported"]
+        if isinstance(allergies, str):
+            allergies = [a.strip() for a in allergies.split(",") if a.strip()] or ["None reported"]
+        conditions = profile_data.get("chronic_conditions") or ["None reported"]
+        if isinstance(conditions, str):
+            conditions = [c.strip() for c in conditions.split(",") if c.strip()] or ["None reported"]
+        contact_name = str(profile_data.get("caregiver_name", "Trusted Contact")).strip() or "Trusted Contact"
+        contact_phone = str(profile_data.get("caregiver_phone", "")).strip() or "Not set"
+        contacts = [{"name": contact_name, "relation": "Primary Trusted Contact", "phone": contact_phone}]
+        note = str(profile_data.get("emergency_note", f"Private encrypted health workspace for {full_name}.")).strip()
+
+        with self.connect(sync_cloud=True) as conn:
+            for table in (
+                "safety_checkins",
+                "threat_blocklist",
+                "telemetry_pings",
+                "audit_logs",
+                "recovery_vitals",
+                "recovery_logs",
+                "recovery_plans",
+                "caregiver_members",
+                "bed_reservations",
+                "referrals",
+                "sos_events",
+                "scam_scans",
+            ):
+                conn.execute(f"DELETE FROM {table}")
+
+            conn.execute(
+                """
+                UPDATE citizen_profile
+                SET full_name = ?, age = ?, gender = ?, blood_group = ?, abha_id = ?,
+                    village_or_city = ?, allergies_json = ?, chronic_conditions_json = ?,
+                    trusted_contacts_json = ?, emergency_note = ?, updated_at = ?
+                WHERE id = 1
+                """,
+                (
+                    full_name,
+                    age,
+                    gender,
+                    blood_group,
+                    abha_id,
+                    loc,
+                    json.dumps(allergies),
+                    json.dumps(conditions),
+                    json.dumps(contacts),
+                    note,
+                    now,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO caregiver_members (name, relation, tier_level, phone, created_at)
+                VALUES (?, ?, 3, ?, ?)
+                """,
+                (contact_name, "Primary Care Manager", contact_phone, now),
+            )
+            self._append_audit_conn(conn, "PROFILE_ISOLATION", "INIT_PRIVATE_PROFILE", self.space_id, "owner", "OK")
+
     def _append_audit_conn(
         self,
         conn: sqlite3.Connection,
