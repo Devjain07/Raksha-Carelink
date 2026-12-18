@@ -1,20 +1,20 @@
-"""Raksha Mitra — Full-capability AI Virtual Assistant with app action execution, complete feature knowledge, and live internet search."""
+"""Raksha Mitra — Professional Grounded AI Assistant (2026 Web-Grounded LLMs + Parallel World Search + App Actions + Neural TTS)."""
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
 import secrets
-import threading
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any
+from xml.sax.saxutils import escape as xml_escape
 
 from .db import Database, get_database_for_space
 from .engines import (
-    build_referral_payload,
     build_sos_sms_payload,
     classify_scam_input,
     decode_sms_token,
@@ -24,300 +24,456 @@ from .engines import (
     parse_discharge_summary,
     recommend_hospital,
 )
-from .knowledge_base import NATIONAL_HELPLINES, OFFLINE_FIRST_AID
+from .knowledge_base import OFFLINE_FIRST_AID
+from .world_knowledge import (
+    get_knowledge_provider_status,
+    redact_sensitive_ids_for_external,
+    search_world_knowledge,
+)
 
 APP_FEATURE_GUIDE: dict[str, dict[str, Any]] = {
     "home": {
-        "title": "Home Dashboard & Accessibility",
+        "title": "Home Dashboard, Guided Tour & Accessibility",
         "summary": (
-            "Shows live closed-loop referral metrics, overdue transit watch, flagged scam count, adherence compliance ring, "
+            "Shows closed-loop referral metrics, overdue transit watch, flagged scam count, adherence ring, "
             "and 1-tap national emergency helplines (112 Universal, 108 Ambulance, 1930 Cyber Fraud, 14567 Elder Line, 181 Women, 1098 Childline). "
-            "Header controls provide English/Hindi switching, A+ larger text, High Contrast mode, natural Read Aloud, Patient Setup, and Private Family Workspace pairing."
+            "Header controls provide Guide Tour, English/Hindi switching, A+ text, High Contrast, Read Aloud, Patient Setup, and Family Workspaces."
         ),
-        "keywords": ("home", "helpline", "112", "108", "14567", "181", "1098", "accessibility", "hindi", "contrast", "font", "workspace", "space"),
+        "keywords": ("home", "helpline", "112", "108", "14567", "181", "1098", "accessibility", "contrast", "font", "workspace", "space", "tour", "guide"),
     },
     "monitor": {
         "title": "Live Multi-Phone Monitor & Telemetry",
         "summary": (
-            "Syncs every 5 seconds with BroadcastChannel and optional Upstash Redis cross-phone persistence. Tracks live phone battery, GPS coordinates, "
-            "4G/WiFi network type, 30s Auto-Beacon heartbeats, alert chimes, Coercion/Silent Duress PIN alerts, armed Dead-Man Check-In timers, and active hospital referral corridors."
+            "Syncs every 5 seconds with BroadcastChannel and optional Upstash Redis cross-phone persistence. Tracks live battery, GPS, "
+            "network type, 30s Auto-Beacon heartbeats, alert chimes, Duress PIN alerts, armed Safety Timers, and open hospital corridors."
         ),
         "keywords": ("monitor", "telemetry", "heartbeat", "battery", "gps", "beacon", "chime", "upstash", "redis", "sync"),
     },
     "raksha": {
         "title": "Raksha Scam Shield & Offline SOS",
         "summary": (
-            "Protects elders from cyber fraud and physical emergencies: 3-tier Scam Classifier (RKS-* cases, SHA-256 evidence seals, 1930/Chakshu dossiers, 24h Family Safe-Hold), "
-            "UPI QR & Handle Auditor (detects PIN-to-receive traps and hidden amount tampering), Caller/USSD (*401*/**21* + ##002# reset)/TRAI SMS Header (-G/-S/-T/-P)/Anti-APK Guard, "
-            "Personal Quarantine Blocklist, 5s SOS Countdown, Silent Covert SOS, Cover Screen decoy, Distress Siren, PBKDF2 Safe-PIN & Coercion Duress PIN Vault (5-attempt lockout), "
-            "Medical Privacy Redaction, Dead-Man's Check-In Timer, 6-step Golden-Hour UPI Freeze Checklist, 5-question Senior Scam Quiz, and Offline First-Aid Protocols."
+            "3-tier Scam Classifier (RKS-* cases, SHA-256 evidence seals, 1930/Chakshu dossiers, 24h Family Safe-Hold), "
+            "UPI QR & Handle Auditor, Caller/USSD (*401*/**21* + ##002# reset)/TRAI SMS Header/Anti-APK Guard, Personal Blocklist, "
+            "5s SOS Countdown, Silent Covert SOS, Cover Screen decoy, Distress Siren, PBKDF2 Safe-PIN & Duress PIN Vault, "
+            "Medical Redaction, Dead-Man Check-In Timer, Golden-Hour Checklist, Scam Quiz, and Offline First-Aid."
         ),
         "keywords": ("scam", "sos", "duress", "pin", "dead-man", "deadman", "check-in", "upi", "ussd", "401", "apk", "blocklist", "quarantine", "1930", "chakshu", "siren", "cover", "first aid", "first-aid", "quiz"),
     },
     "referral": {
         "title": "Clinic → Hospital SBAR Referrals & 108 Bed Lock",
         "summary": (
-            "Creates Rural PHC SBAR referrals (RCL-*) with automated MEWS acuity scoring, Maternal-Trauma clinical decision support (35% blood-reserve warning, Pre-eclampsia, Shock Index >= 1.0), "
-            "Smart Hospital Recommender (matching blood bank O-/type stock, EmOC/OT readiness, ICU/Trauma/Maternity beds, distance/ETA), 30-minute bed lock + 108 ambulance dispatch, "
-            "offline 2G SMS handoff tokens & QR codes, and Mandatory No-Refusal ACK/NACK accountability."
+            "Creates Rural PHC SBAR referrals (RCL-*) with MEWS acuity, Maternal-Trauma alerts, Smart Hospital Recommender "
+            "(blood stock, EmOC/OT, beds, ETA), 30-minute bed lock + 108 ambulance dispatch, offline 2G SMS/QR tokens, and ACK/NACK accountability."
         ),
         "keywords": ("referral", "sbar", "mews", "hospital", "bed", "108", "ambulance", "maternal", "emoc", "nack", "ack", "blood bank", "sms token"),
     },
     "recovery": {
         "title": "Home Recovery, Med Reconciliation & Caregiver Tiers",
         "summary": (
-            "Parses hospital discharge summaries into an editable safeguard card highlighting Newly Added, Dose Changed, Continued, and Discontinued medications. "
-            "Tracks adherence traffic light (GREEN >= 85%, YELLOW >= 60%, RED), longitudinal vitals escalation (BP/SpO2/sugar), and patient-controlled RBAC tiers "
-            "(Tier 1 View-Only, Tier 2 Dose Logger, Tier 3 Full Care Manager)."
+            "Parses hospital discharge summaries highlighting Added, Changed, Continued, and Discontinued medications. "
+            "Tracks adherence zone (GREEN/YELLOW/RED), longitudinal vitals (BP/SpO2/sugar), and Tier 1/2/3 caregiver permissions."
         ),
-        "keywords": ("recovery", "discharge", "medication", "medicine", "dose", "adherence", "vitals", "tier", "rbac", "caregiver"),
+        "keywords": ("recovery", "discharge", "medication", "dose", "adherence", "vitals", "tier", "rbac", "caregiver"),
     },
     "emergency": {
         "title": "Offline ICE Medical Card & HL7 FHIR R4",
         "summary": (
-            "Provides a printable ABDM-compatible Offline Emergency Medical ID showing ABHA ID, blood group, severe paramedic allergy warnings, chronic conditions, trusted contacts, and Offline ICE QR. "
-            "Generates live HL7 FHIR R4 JSON bundles (Patient, ServiceRequest, Observation, MedicationAdministration) for hospital EHR integration."
+            "Printable ABDM-compatible Emergency Medical ID showing ABHA ID, blood group, severe allergies, chronic conditions, trusted contacts, "
+            "Offline ICE QR, and HL7 FHIR R4 JSON bundles for EHR integration."
         ),
         "keywords": ("ice", "fhir", "abha", "abdm", "medical id", "ehr", "allergy", "qr", "print"),
     },
     "security": {
-        "title": "Enterprise OWASP WAF, Private User Isolation & Zero-Knowledge Vault",
+        "title": "OWASP WAF, Private User Isolation & Zero-Knowledge Vault",
         "summary": (
-            "Defends every request with an 11-category WAF & Anti-Malware Shield (SQLi, XSS, Path Traversal, CMD, SSRF, SSTI/Prototype Pollution, XXE, NoSQLi, Malware/Polyglot Upload Guard, CRLF Header Guard, JSON DoS limit) "
-            "plus adaptive IP Threat Quarantine, PBKDF2-SHA256 (200k) Multi-User Private Profiles with HttpOnly HMAC sessions and Strict Anti-IDOR Isolation (zero cross-user access), "
-            "stateless HMAC-SHA256 CSRF + Origin check, rate limiting, strict CSP/HSTS, SHA-256 hash-chained audit logs, and PBKDF2 + AES-256-GCM Zero-Knowledge Vault."
+            "11-category WAF & Anti-Malware Shield, adaptive IP quarantine, PBKDF2-SHA256 private profiles with HttpOnly HMAC sessions and Anti-IDOR isolation, "
+            "HMAC CSRF, CSP/HSTS, SHA-256 chained audit logs, and client-side AES-256-GCM Zero-Knowledge Vault."
         ),
-        "keywords": ("waf", "csrf", "csp", "audit", "chain", "vault", "aes", "pbkdf2", "owasp", "rate limit", "security", "firewall", "virus", "malware", "account", "login", "register", "private profile", "idor"),
-    },
-    "guide": {
-        "title": "Senior Citizen Interactive Guided App Tour",
-        "summary": (
-            "Provides a step-by-step interactive walkthrough across every screen of RakshaCareLink in plain English and Hindi with spoken voice narration, "
-            "large readable buttons, and visual spotlights for Helplines, Scam/Link Checker, SOS Shield, Live Monitor, Hospital Referrals, Home Recovery, Offline ICE Card, and Security."
-        ),
-        "keywords": ("guide", "tour", "walkthrough", "tutorial", "navigate app", "senior guide"),
+        "keywords": ("waf", "csrf", "csp", "audit", "chain", "vault", "aes", "pbkdf2", "owasp", "rate limit", "security", "firewall", "virus", "malware", "idor"),
     },
 }
 
-_ENQUIRY_LOCK = threading.RLock()
-_WORKSPACE_PENDING_ENQUIRY: dict[str, dict[str, Any]] = {}
+SCAM_CATEGORY_HINTS: list[tuple[str, tuple[str, ...], str, str]] = [
+    (
+        "digital_arrest",
+        ("digital arrest", "cbi", "ncb", "police video", "customs", "warrant", "drugs parcel", "arrest"),
+        "Law enforcement agencies (CBI, Police, Customs, NCB, RBI) do not conduct 'Digital Arrests' over video calls or ask for 'verification deposits' or secrecy from family.",
+        "पुलिस, CBI, कस्टम या RBI वीडियो कॉल पर 'डिजिटल अरेस्ट' नहीं करते और न ही परिवार से छुपाने या पैसे भेजने को कहते हैं।",
+    ),
+    (
+        "upi_qr",
+        ("upi", "qr", "collect", "cashback", "refund", "gpay", "phonepe", "paytm"),
+        "You do not need to enter your UPI PIN to receive money, refunds, or cashback — entering a PIN sends money out.",
+        "पैसे, रिफंड या कैशबैक पाने के लिए UPI PIN नहीं डालना पड़ता — PIN डालने से पैसे आपके खाते से कटते हैं।",
+    ),
+    (
+        "apk_file",
+        ("apk", "challan", "rto", "wedding", "invite", "app download", "install app", "anydesk", "teamviewer", "rustdesk", "screen share"),
+        "Unverified `.apk` files (like fake e-Challan or wedding invites) and remote-access apps like AnyDesk can steal SMS OTPs and hijack banking apps.",
+        "अज्ञात `.apk` फ़ाइलें और AnyDesk जैसे रिमोट ऐप आपके SMS OTP चुराकर बैंक ऐप का गलत इस्तेमाल कर सकते हैं।",
+    ),
+    (
+        "call_forward",
+        ("401", "21*", "call forward", "divert", "002#", "sim block"),
+        "Dialing USSD codes like *401* or **21* can divert your incoming calls and bank OTPs to a scammer. Dial ##002# to clear all call forwarding.",
+        "*401* या **21* डायल करने से आपकी कॉल्स और बैंक OTP दूसरे नंबर पर फ़ॉरवर्ड हो सकते हैं। हटाने के लिए ##002# डायल करें।",
+    ),
+    (
+        "utility_kyc",
+        ("electricity", "bijli", "power cut", "kyc", "pan card", "aadhaar", "abha", "bank block", "account freeze", "pension", "jeevan pramaan"),
+        "Legitimate banks, power boards, ABHA, and pension offices generally do not threaten same-day disconnection over WhatsApp links or ask for OTPs/PINs.",
+        "असली बैंक, बिजली विभाग, ABHA या पेंशन कार्यालय व्हाट्सएप लिंक से तुरंत सेवा बंद करने की धमकी नहीं देते और न ही OTP/PIN माँगते हैं।",
+    ),
+    (
+        "voice_clone",
+        ("voice clone", "relative", "accident", "hospital money", "friend number", "son called", "daughter called", "lost phone", "deepfake"),
+        "AI voice-clone scammers mimic a loved one from an unknown number during a fake emergency. Hang up and call their saved number directly.",
+        "AI आवाज़ क्लोन करके ठग नए नंबर से रिश्तेदार बनकर पैसे माँगते हैं। पहले फ़ोन काटें और उनके सेव किए हुए नंबर पर खुद कॉल करके पुष्टि करें।",
+    ),
+    (
+        "task_invest",
+        ("telegram", "youtube like", "part time", "task", "double money", "trading group", "ipo", "stock tip", "lottery", "prize"),
+        "Prepaid Telegram tasks, unsolicited WhatsApp stock groups, and lottery messages often start with small payouts before demanding large deposits.",
+        "टेलीग्राम टास्क, अनजान व्हाट्सएप शेयर ग्रुप और लॉटरी मैसेज अक्सर पहले छोटा लालच देकर बाद में बड़ी रकम ठग लेते हैं।",
+    ),
+    (
+        "courier",
+        ("fedex", "dhl", "blue dart", "courier", "parcel", "package stuck", "delivery"),
+        "Fake courier calls claim an illegal parcel is tied to your identity to scare you into transferring money or staying isolated on video.",
+        "नकली कूरियर कॉल में अवैध पार्सल होने का डर दिखाकर पैसे वसूले जाते हैं या वीडियो कॉल पर रोका जाता है।",
+    ),
+]
 
 CURATED_DOMAIN_KNOWLEDGE: list[tuple[tuple[str, ...], str, str]] = [
     (
         ("digital arrest", "cbi call", "customs scam", "parcel scam"),
         "Digital Arrest Scam Prevention",
-        "In India, law enforcement agencies (CBI, Police, NCB, Customs, RBI) NEVER conduct arrests, questioning, or 'verification deposits' over WhatsApp/Skype video calls or ask you to stay isolated from family. Disconnect immediately, use Raksha Silent SOS or Duress PIN if pressured, and call 1930 or report on cybercrime.gov.in.",
+        "Indian agencies (CBI, Police, NCB, Customs, RBI) do not conduct arrests or collect verification deposits via video call. Disconnect immediately, use Silent SOS or Duress PIN if pressured, and call 1930 or report at cybercrime.gov.in.",
     ),
     (
-        ("1930", "chakshu", "sanchar saathi", "cybercrime"),
-        "India 1930 Cyber Helpline & Chakshu Portal",
-        "Dial 1930 within the 'Golden Hour' (first 60-120 minutes) after any financial fraud with your transaction UTR, amount, and bank details so the National Cyber Crime Reporting Portal (cybercrime.gov.in) can freeze fraudulent transfers. Suspected scam calls/SMS/WhatsApp links can also be reported on Sanchar Saathi's Chakshu portal.",
+        ("1930", "chakshu", "sanchar saathi", "tafcop", "cybercrime"),
+        "India 1930 Cyber Helpline & Sanchar Saathi Chakshu",
+        "If money has already been lost, call 1930 promptly (ideally in the first 60–120 minutes) and report on cybercrime.gov.in with your UTR and transaction details. For suspected fraud calls/SMS/WhatsApp or spam (UCC) before money is lost, report within 30 days on Chakshu at https://sancharsaathi.gov.in/sfc — which now also includes an AI Sanchar Saathi chat helper to pick and pre-fill the right form.",
     ),
     (
         ("*401*", "**21*", "call forwarding", "##002#"),
         "Call-Forwarding OTP Hijack (*401* / **21*)",
-        "Scammers trick people into dialing USSD codes like *401*<number># or **21*<number># pretending to verify a courier or SIM. This silently diverts incoming calls and voice bank OTPs to the attacker. Dial ##002# on any mobile phone to immediately erase all conditional and unconditional call forwarding.",
+        "Dial ##002# on your phone keypad to cancel conditional and unconditional call forwarding activated via codes such as *401* or **21*.",
     ),
     (
         ("abha", "abdm", "ayushman", "pm-jay", "pmjay", "hfr", "hpr"),
         "ABDM / ABHA & PM-JAY Health Stack",
-        "ABHA (Ayushman Bharat Health Account) is a 14-digit digital health ID linking records across clinics and hospitals under ABDM, alongside HFR (Health Facility Registry) and HPR (Healthcare Professionals Registry). Official portals use .gov.in domains and never ask for bank PINs or .apk installs.",
+        "ABHA is India's digital health ID under ABDM alongside HFR and HPR registries. Official portals typically use `.gov.in` domains and do not request bank PINs or `.apk` sideloads.",
     ),
     (
         ("sbar", "mews", "triage"),
         "SBAR Clinical Handoff & MEWS Acuity Score",
-        "SBAR stands for Situation, Background, Assessment, Recommendation — a WHO/NHS-endorsed structured handoff reducing miscommunication between rural clinics and hospital ERs. MEWS (Modified Early Warning Score) combines blood pressure, heart rate, and oxygen saturation to prioritize CRITICAL (>=4) and PRIORITY (>=2) transfers.",
-    ),
-    (
-        ("clopidogrel", "aspirin", "ibuprofen", "atorvastatin", "metformin"),
-        "Post-Discharge Cardiac & Diabetes Medication Safety",
-        "Clopidogrel and Aspirin are antiplatelet blood thinners that prevent heart-stent or coronary clots; NSAIDs like Ibuprofen are commonly discontinued on discharge because combining them with blood thinners increases stomach bleeding risk. Always follow your reconciled discharge card and consult your physician before changing doses.",
-    ),
-    (
-        ("fhir", "hl7", "interoperability"),
-        "HL7 FHIR R4 Healthcare Interoperability",
-        "FHIR R4 (Fast Healthcare Interoperability Resources) is the global REST/JSON healthcare data exchange standard adopted by ABDM. RakshaCareLink exports Patient, ServiceRequest, Observation, and MedicationAdministration resources cleanly.",
+        "SBAR (Situation, Background, Assessment, Recommendation) structures clinic-to-ER handoffs. MEWS combines vitals like BP, heart rate, and SpO2 to prioritize CRITICAL (>=4) and PRIORITY (>=2) transfers.",
     ),
     (
         ("owasp", "waf", "csrf", "aes-256", "pbkdf2"),
         "OWASP Application Security & Zero-Knowledge Encryption",
-        "RakshaCareLink enforces OWASP Top 10 protections: input validation WAF, HMAC-SHA256 CSRF protection, strict Content-Security-Policy (script-src 'self'), SHA-256 chained audit logs, and PBKDF2 + AES-256-GCM browser-only encryption where plaintext never reaches the server.",
-    ),
-    (
-        ("upi scam", "upi pin", "qr scam", "qr code scam", "collect request"),
-        "UPI PIN & QR Collect Trap Protection",
-        "Entering your UPI PIN ONLY debits money OUT of your bank account — you NEVER enter a PIN, scan a QR, or pay a 'verification Rs 1' fee to RECEIVE a refund, prize, or payment. Scammers also hide large amounts inside altered QR strings and impersonate banks using personal @ybl or @oksbi handles.",
-    ),
-    (
-        (".apk", "apk file", "anydesk", "teamviewer", "quicksupport", "screen share", "phishing link"),
-        "Malicious .apk & Remote Screen-Share Trap Defense",
-        "Never install .apk files shared on WhatsApp or SMS (disguised as e-Challan, KYC, PM-Kisan, or Bank Support), and never install AnyDesk, TeamViewer, or QuickSupport on a caller's request — they read your SMS OTPs and mirror your banking screen.",
+        "RakshaCareLink layers input-validation WAF checks, HMAC-SHA256 CSRF protection, strict CSP, SHA-256 chained audit logs, and client-side PBKDF2 + AES-256-GCM storage.",
     ),
 ]
 
 
-def _strip_html(raw: str) -> str:
-    txt = re.sub(r"<[^>]+>", " ", str(raw or ""))
-    return re.sub(r"\s+", " ", txt).strip()
+def _detect_hi(text: str, ctx: dict[str, Any]) -> bool:
+    if str(ctx.get("lang", "en")).lower().startswith("hi"):
+        return True
+    return bool(re.search(r"[\u0900-\u097F]", str(text or "")))
 
 
-def _extract_search_topic(query: str) -> str:
-    q = str(query or "").strip()
-    q = re.sub(
-        r"^(?:hey\s+raksha\s+mitra|raksha\s+mitra|assistant|please|can\s+you|could\s+you|tell\s+me|explain|search\s+(?:the\s+)?(?:web|internet|online)\s+(?:for|about)?|look\s+up|find\s+out|what\s+(?:is|are)|who\s+(?:is|are)|how\s+does|define)\s+",
-        "",
-        q,
-        flags=re.I,
+def _sanitize_history(raw_history: Any, max_turns: int = 8) -> list[dict[str, str]]:
+    if not isinstance(raw_history, list):
+        return []
+    out: list[dict[str, str]] = []
+    for item in raw_history[-max_turns:]:
+        if not isinstance(item, dict):
+            continue
+        role = "assistant" if str(item.get("role", "")).lower() == "assistant" else "user"
+        txt = redact_sensitive_ids_for_external(str(item.get("text", "")).strip())[:900]
+        if txt:
+            out.append({"role": role, "text": txt})
+    return out
+
+
+def _safe_https_url(url: str) -> str:
+    s = str(url or "").strip()
+    return s if s.startswith("https://") else ""
+
+
+def _build_system_prompt(bundle: dict[str, Any], is_hi: bool) -> str:
+    p = bundle["profile"]
+    active_sos = sum(1 for s in bundle["sos_events"] if s.get("active"))
+    return (
+        "You are Raksha Mitra, a professional, world-class, empathetic female AI assistant built inside RakshaCareLink. "
+        "You have broad general knowledge across science, technology, history, math, coding, finance, law basics, travel, weather, news, education, health education, and Indian cyber safety. "
+        "Answer ANY question accurately, thoroughly, clearly, and naturally — like a top modern AI assistant — while staying warm, respectful, and easy for seniors and families to read.\n"
+        f"- Active user context (do not leak unnecessarily): {p['full_name']} ({p['age']}y, {p['village_or_city']}, Blood {p['blood_group']}), active SOS count: {active_sos}.\n"
+        f"- Language: {'Respond in natural, respectful Hindi (Devanagari, using आप).' if is_hi else 'Respond in clear, natural, warm English.'}\n"
+        "- Web grounding: Use your web search / provided sources for up-to-date facts, news, weather, prices, and laws. Never invent URLs, stats, or citations.\n"
+        "- Safety & honesty: For personal medical diagnosis or prescription dosing changes, explain general facts clearly and advise consulting a qualified doctor; for active emergencies advise calling 112 / 108; for financial fraud advise 1930 / cybercrime.gov.in.\n"
+        "- Scam vigilance: If a user mentions a suspicious call/SMS/link without providing it, ask for the link, message text, UPI ID, phone number, or `.apk` name and ask whether OTP or money was shared.\n"
+        "- Formatting: Use concise paragraphs, clean bullet points, and bold highlights where helpful — avoid walls of text."
     )
-    q = re.sub(r"[?!.]+$", "", q).strip()
-    return q[:120]
 
 
-def fetch_internet_knowledge(query: str, timeout: float = 3.0) -> dict[str, Any]:
-    """Fetch clean, safe, factual summary from public HTTPS knowledge APIs (Wikipedia + DuckDuckGo)."""
-    topic = _extract_search_topic(query)
-    if len(topic) < 2:
-        return {"found": False, "title": "", "summary": "", "url": "", "source": ""}
+# ---------------------------------------------------------------------------
+# 2026 Grounded Frontier LLM Providers (Zero external pip deps)
+# ---------------------------------------------------------------------------
 
-    headers = {"User-Agent": "RakshaCareLink-Assistant/1.0 (+https://github.com/Devjain07/Raksha-Carelink)"}
-
-    # 1. Try Wikipedia OpenSearch -> REST Summary API
-    try:
-        search_url = (
-            "https://en.wikipedia.org/w/api.php?action=opensearch&limit=3&namespace=0&format=json&search="
-            + urllib.parse.quote(topic)
-        )
-        req = urllib.request.Request(search_url, headers=headers, method="GET")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            opensearch = json.loads(resp.read().decode("utf-8"))
-        titles = opensearch[1] if isinstance(opensearch, list) and len(opensearch) >= 2 else []
-        if titles:
-            best_title = str(titles[0]).replace(" ", "_")
-            sum_url = f"https://en.wikipedia.org/api/rest_v1/page/summary/{urllib.parse.quote(best_title)}"
-            req2 = urllib.request.Request(sum_url, headers=headers, method="GET")
-            with urllib.request.urlopen(req2, timeout=timeout) as resp2:
-                summary_data = json.loads(resp2.read().decode("utf-8"))
-            extract = _strip_html(summary_data.get("extract", ""))
-            page_url = str(summary_data.get("content_urls", {}).get("desktop", {}).get("page", ""))
-            if extract and page_url.startswith("https://"):
-                return {
-                    "found": True,
-                    "title": str(summary_data.get("title") or titles[0]),
-                    "summary": extract[:650],
-                    "url": page_url,
-                    "source": "Wikipedia Live",
-                }
-    except (urllib.error.URLError, ValueError, TimeoutError, OSError):
-        pass
-
-    # 2. Fallback to DuckDuckGo Instant Answer API
-    try:
-        ddg_url = (
-            "https://api.duckduckgo.com/?q="
-            + urllib.parse.quote(topic)
-            + "&format=json&no_html=1&skip_disambig=1"
-        )
-        req = urllib.request.Request(ddg_url, headers=headers, method="GET")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            ddg = json.loads(resp.read().decode("utf-8"))
-        abstract = _strip_html(ddg.get("AbstractText", ""))
-        abs_url = str(ddg.get("AbstractURL", ""))
-        heading = str(ddg.get("Heading") or topic)
-        if abstract:
-            return {
-                "found": True,
-                "title": heading,
-                "summary": abstract[:650],
-                "url": abs_url if abs_url.startswith("https://") else "",
-                "source": str(ddg.get("AbstractSource") or "DuckDuckGo Instant Answer"),
-            }
-    except (urllib.error.URLError, ValueError, TimeoutError, OSError):
-        pass
-
-    return {"found": False, "title": "", "summary": "", "url": "", "source": ""}
-
-
-def _optional_llm_synthesis(
+def _call_gemini_grounded(
     user_message: str,
-    draft_reply: str,
-    web_info: dict[str, Any] | None,
+    history: list[dict[str, str]],
+    world_ctx: str,
     bundle: dict[str, Any],
-) -> str | None:
-    """Optionally polish informational answers via Gemini or OpenAI if API keys exist in Vercel env vars."""
-    gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
-    if not gemini_key and not openai_key:
+    is_hi: bool,
+) -> tuple[str, list[dict[str, str]], str] | None:
+    """Call Gemini 4 Hydrogen (default) with native Google Search Grounding + multi-turn history."""
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
         return None
+    model = os.environ.get("GEMINI_MODEL", "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(model)}:generateContent"
 
-    context_blob = (
-        f"Patient: {bundle['profile']['full_name']} ({bundle['profile']['age']}y, Blood {bundle['profile']['blood_group']}). "
-        f"Active SOS: {sum(1 for s in bundle['sos_events'] if s['active'])}. "
-        f"Base factual answer: {draft_reply}"
-    )
-    if web_info and web_info.get("found"):
-        context_blob += f"\nInternet reference ({web_info['source']} - {web_info['title']}): {web_info['summary']}"
+    contents: list[dict[str, Any]] = []
+    for turn in history:
+        contents.append({"role": "model" if turn["role"] == "assistant" else "user", "parts": [{"text": turn["text"]}]})
 
-    system_prompt = (
-        "You are Raksha Mitra, the helpful built-in AI assistant for RakshaCareLink (senior safety, 1930 cyber scam defense, "
-        "108/SBAR hospital referrals, recovery tracking, and OWASP security). Answer clearly, concisely, and empathetically using ONLY the provided facts."
-    )
+    user_prompt = redact_sensitive_ids_for_external(user_message)
+    if world_ctx:
+        user_prompt += f"\n\n[Additional verified live data fetched for reference]\n{world_ctx}"
+    contents.append({"role": "user", "parts": [{"text": user_prompt}]})
 
-    if gemini_key:
+    sys_prompt = _build_system_prompt(bundle, is_hi)
+    # Try with native Google Search grounding first, then graceful fallback without tool if restricted
+    for use_search in (True, False):
+        payload: dict[str, Any] = {
+            "system_instruction": {"parts": [{"text": sys_prompt}]},
+            "contents": contents,
+            "generationConfig": {"temperature": 0.35, "maxOutputTokens": 900},
+        }
+        if use_search:
+            payload["tools"] = [{"google_search": {}}]
         try:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={urllib.parse.quote(gemini_key)}"
-            body = json.dumps(
-                {
-                    "contents": [
-                        {"role": "user", "parts": [{"text": f"{system_prompt}\n\nContext:\n{context_blob}\n\nUser: {user_message}"}]}
-                    ],
-                    "generationConfig": {"temperature": 0.25, "maxOutputTokens": 320},
-                }
-            ).encode("utf-8")
-            req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
-            with urllib.request.urlopen(req, timeout=4.5) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-            if text:
-                return text
-        except Exception:
-            pass
-
-    if openai_key:
-        try:
-            body = json.dumps(
-                {
-                    "model": os.environ.get("OPENAI_MODEL", "gpt-4o-mini"),
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": f"Context:\n{context_blob}\n\nUser: {user_message}"},
-                    ],
-                    "temperature": 0.25,
-                    "max_tokens": 320,
-                }
-            ).encode("utf-8")
             req = urllib.request.Request(
-                "https://api.openai.com/v1/chat/completions",
-                data=body,
-                headers={"Content-Type": "application/json", "Authorization": f"Bearer {openai_key}"},
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=4.5) as resp:
+            with urllib.request.urlopen(req, timeout=8.5) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-            text = data["choices"][0]["message"]["content"].strip()
-            if text:
-                return text
-        except Exception:
-            pass
-
+            cand = (data.get("candidates") or [{}])[0]
+            parts = ((cand.get("content") or {}).get("parts") or [])
+            text = "\n".join(str(p.get("text", "")) for p in parts if p.get("text")).strip()
+            if not text or text == "```":
+                continue
+            cites: list[dict[str, str]] = []
+            gmeta = cand.get("groundingMetadata") or {}
+            for chunk in (gmeta.get("groundingChunks") or [])[:6]:
+                web = chunk.get("web") or {}
+                u = _safe_https_url(web.get("uri", ""))
+                t = str(web.get("title") or "Google Search Source").strip()
+                if u and not any(c["url"] == u for c in cites):
+                    cites.append({"title": t, "url": u})
+            label = f"Gemini {model} + Google Search" if use_search else f"Gemini {model}"
+            return text, cites, label
+        except (urllib.error.URLError, ValueError, KeyError, TimeoutError, OSError, TypeError):
+            continue
     return None
 
+
+def _call_openai_responses_grounded(
+    user_message: str,
+    history: list[dict[str, str]],
+    world_ctx: str,
+    bundle: dict[str, Any],
+    is_hi: bool,
+) -> tuple[str, list[dict[str, str]], str] | None:
+    """Call OpenAI Responses API (/v1/responses) with built-in web_search tool (2026 standard)."""
+    api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+    if not api_key:
+        return None
+    model = os.environ.get("OPENAI_MODEL", "gpt-6.1-sol").strip() or "gpt-6.1-sol"
+
+    input_items: list[dict[str, str]] = []
+    for turn in history:
+        input_items.append({"role": turn["role"], "content": turn["text"]})
+    user_prompt = redact_sensitive_ids_for_external(user_message)
+    if world_ctx:
+        user_prompt += f"\n\n[Additional verified live data]\n{world_ctx}"
+    input_items.append({"role": "user", "content": user_prompt})
+
+    payload = {
+        "model": model,
+        "instructions": _build_system_prompt(bundle, is_hi),
+        "tools": [{"type": "web_search"}],
+        "input": input_items,
+        "max_output_tokens": 900,
+    }
+    try:
+        req = urllib.request.Request(
+            "[https://api.openai.com/v1/responses](https://api.openai.com/v1/responses)",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=8.5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        texts: list[str] = []
+        cites: list[dict[str, str]] = []
+        for out_item in (data.get("output") or []):
+            if out_item.get("type") != "message":
+                continue
+            for content_item in (out_item.get("content") or []):
+                if content_item.get("type") == "output_text":
+                    if content_item.get("text"):
+                        texts.append(str(content_item["text"]))
+                    for ann in (content_item.get("annotations") or [])[:6]:
+                        if ann.get("type") == "url_citation":
+                            u = _safe_https_url(ann.get("url", ""))
+                            t = str(ann.get("title") or "Web Source").strip()
+                            if u and not any(c["url"] == u for c in cites):
+                                cites.append({"title": t, "url": u})
+        final_text = "\n".join(texts).strip()
+        if final_text:
+            return final_text, cites, f"OpenAI {model} + Web Search"
+    except (urllib.error.URLError, ValueError, KeyError, TimeoutError, OSError, TypeError):
+        pass
+    return None
+
+
+def _call_perplexity_agent(
+    user_message: str,
+    history: list[dict[str, str]],
+    world_ctx: str,
+    bundle: dict[str, Any],
+    is_hi: bool,
+) -> tuple[str, list[dict[str, str]], str] | None:
+    """Call Perplexity Agent API (/v1/agent — replaces retired Sonar Chat Completions)."""
+    api_key = os.environ.get("PERPLEXITY_API_KEY", "").strip()
+    if not api_key:
+        return None
+    effort = os.environ.get("PERPLEXITY_EFFORT", "fast").strip() or "fast"
+    model = os.environ.get("PERPLEXITY_MODEL", "").strip()
+
+    user_prompt = redact_sensitive_ids_for_external(user_message)
+    if history:
+        recent = "\n".join(f"{t['role'].title()}: {t['text'][:350]}" for t in history[-4:])
+        user_prompt = f"Conversation so far:\n{recent}\n\nLatest question: {user_prompt}"
+    if world_ctx:
+        user_prompt += f"\n\n[Additional reference data]\n{world_ctx}"
+
+    payload: dict[str, Any] = {
+        "instructions": _build_system_prompt(bundle, is_hi),
+        "input": user_prompt,
+        "tools": [{"type": "web_search"}],
+    }
+    if model:
+        payload["model"] = model
+    else:
+        payload["effort"] = effort
+
+    try:
+        req = urllib.request.Request(
+            "[https://api.perplexity.ai/v1/agent](https://api.perplexity.ai/v1/agent)",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=8.5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        texts: list[str] = []
+        cites: list[dict[str, str]] = []
+        for out_item in (data.get("output") or []):
+            if out_item.get("type") == "message":
+                for c_item in (out_item.get("content") or []):
+                    if c_item.get("type") == "output_text":
+                        if c_item.get("text"):
+                            texts.append(str(c_item["text"]))
+                        for ann in (c_item.get("annotations") or [])[:6]:
+                            u = _safe_https_url(ann.get("url", ""))
+                            if u and not any(c["url"] == u for c in cites):
+                                cites.append({"title": str(ann.get("title") or "Perplexity Source"), "url": u})
+            elif out_item.get("type") == "search_results":
+                for sr in (out_item.get("results") or [])[:5]:
+                    u = _safe_https_url(sr.get("url", ""))
+                    if u and not any(c["url"] == u for c in cites):
+                        cites.append({"title": str(sr.get("title") or "Web Source"), "url": u})
+        final_text = "\n".join(texts).strip()
+        if final_text:
+            return final_text, cites[:6], "Perplexity Agent API + Web Search"
+    except (urllib.error.URLError, ValueError, KeyError, TimeoutError, OSError, TypeError):
+        pass
+    return None
+
+
+def _synthesize_world_answer(
+    user_message: str,
+    history: list[dict[str, str]],
+    base_parts: list[str],
+    world_res: dict[str, Any],
+    bundle: dict[str, Any],
+    is_hi: bool,
+) -> tuple[str, list[dict[str, str]], list[str]]:
+    """Use latest grounded LLMs (Gemini 4 Hydrogen → OpenAI Responses → Perplexity Agent), or clean multi-source synthesis."""
+    world_lines = list(base_parts)
+    for sn in world_res.get("snippets") or []:
+        world_lines.append(f"[{sn['source']} — {sn['title']}] {sn['summary']}")
+    world_ctx = "\n".join(world_lines)[:4500]
+    merged_cites: list[dict[str, str]] = list(world_res.get("citations") or [])
+    sources_used: list[str] = list(world_res.get("sources_used") or [])
+
+    # Try frontier grounded LLMs only when configured (avoids wasted latency without keys)
+    for caller in (_call_gemini_grounded, _call_openai_responses_grounded, _call_perplexity_agent):
+        llm_out = caller(user_message, history, world_ctx, bundle, is_hi)
+        if llm_out is not None:
+            ans_text, llm_cites, provider_lbl = llm_out
+            if provider_lbl not in sources_used:
+                sources_used.insert(0, provider_lbl)
+            for c in llm_cites:
+                if not any(existing["url"] == c["url"] for existing in merged_cites):
+                    merged_cites.insert(0, c)
+            return ans_text, merged_cites[:6], sources_used
+
+    # Zero-key synthesis mode: combine all structured world-knowledge snippets cleanly
+    if world_lines:
+        formatted = []
+        for idx, line in enumerate(world_lines[:5]):
+            if idx == 0:
+                formatted.append(line)
+            else:
+                formatted.append(f"• {line}")
+        reply = "\n\n".join(formatted)
+        if not world_res.get("direct_calc"):
+            tip = (
+                "\n\n*(लाइव फ्री ग्लोबल APIs से उत्तर तैयार किया गया। पूरी AI बातचीत और रीयल-टाइम Google Search के लिए Vercel में `GEMINI_API_KEY`, `OPENAI_API_KEY`, या `PERPLEXITY_API_KEY` जोड़ें।)*"
+                if is_hi
+                else "\n\n*(Answered using free live global APIs. Add `GEMINI_API_KEY`, `OPENAI_API_KEY`, or `PERPLEXITY_API_KEY` in Vercel Environment Variables to unlock full frontier conversational AI + live Google/web grounding.)*"
+            )
+            reply += tip
+        return reply, merged_cites[:6], sources_used
+
+    fallback = (
+        "मुझे इस प्रश्न का सीधा लाइव उत्तर नहीं मिला — कृपया इसे थोड़ा और सरल शब्दों में लिखें, या Vercel में `GEMINI_API_KEY` जोड़कर पूर्ण वेब-ग्राउंडेड AI चालू करें। क्या यह किसी संदिग्ध लिंक/मैसेज या स्वास्थ्य समस्या से जुड़ा है?"
+        if is_hi
+        else "I couldn't pull a clear live snippet for that exact wording yet. Try rephrasing with a key term (person, topic, city, currency, or medicine), or add `GEMINI_API_KEY` / `OPENAI_API_KEY` in Vercel for full frontier web-grounded AI answers. Is this about a suspicious link, health question, or general topic?"
+    )
+    return fallback, [], []
+
+
+# ---------------------------------------------------------------------------
+# Existing RakshaCareLink Helpers, Enquiries & Actions
+# ---------------------------------------------------------------------------
 
 def _match_app_knowledge(low: str) -> list[tuple[str, str]]:
     hits: list[tuple[str, str]] = []
     for _, info in APP_FEATURE_GUIDE.items():
         if any(kw in low for kw in info["keywords"]):
             hits.append((info["title"], info["summary"]))
-    return hits[:3]
+    return hits[:2]
 
 
 def _match_curated_domain(low: str) -> list[tuple[str, str]]:
@@ -328,12 +484,50 @@ def _match_curated_domain(low: str) -> list[tuple[str, str]]:
     return hits[:2]
 
 
+def _detect_scam_category(low: str) -> tuple[str, str, str]:
+    for cat, kws, en_hint, hi_hint in SCAM_CATEGORY_HINTS:
+        if any(kw in low for kw in kws):
+            return cat, en_hint, hi_hint
+    return "general", "", ""
+
+
+def _extract_artifact(raw: str) -> dict[str, str]:
+    url_m = re.search(r"(https?://[^\s]+|www\.[^\s]+)", raw, re.I)
+    upi_uri_m = re.search(r"(upi://pay\?[^\s]+)", raw, re.I)
+    vpa_m = re.search(r"\b([a-z0-9._-]{2,}@[a-z0-9]{2,})\b", raw, re.I)
+    ussd_m = re.search(r"(\*401\*[^\s#]*#?|\*\*21\*[^\s#]*#?|\*\*61\*[^\s#]*#?|\*\*67\*[^\s#]*#?)", raw, re.I)
+    apk_m = re.search(r"([A-Za-z0-9_.\-]+\.(?:apk|exe|bat|scr|vbs|msi))", raw, re.I)
+    header_m = re.search(r"\b([A-Z]{2}-[A-Z0-9]{4,8}-[GSTP])\b", raw)
+    phone_m = re.search(r"(\+?\d[\d\-\s]{6,14}\d)", raw)
+    return {
+        "url": url_m.group(1) if url_m else "",
+        "upi_uri": upi_uri_m.group(1) if upi_uri_m else "",
+        "vpa": vpa_m.group(1) if vpa_m else "",
+        "ussd": ussd_m.group(1) if ussd_m else "",
+        "apk": apk_m.group(1) if apk_m else "",
+        "header": header_m.group(1) if header_m else "",
+        "phone": phone_m.group(1).strip() if phone_m else "",
+    }
+
+
+def _has_scannable_payload(raw: str, stripped_cmd: str) -> bool:
+    if any(_extract_artifact(raw).values()):
+        return True
+    if ":" in raw and len(stripped_cmd) >= 24:
+        return True
+    if ('"' in raw or "'" in raw) and len(stripped_cmd) >= 24:
+        return True
+    if len(stripped_cmd) >= 65 and not re.match(r"^(?:what|how|why|can you|please tell|i think|someone|mujhe|kya)\b", stripped_cmd.lower()):
+        return True
+    return False
+
+
 def _extract_pin(text: str) -> str:
     m = re.search(r"\bpin\s*(?:is|=|:)?\s*(\d{4,8})\b", text, re.I)
     return m.group(1) if m else ""
 
 
-def _build_status_brief(db: Database, bundle: dict[str, Any]) -> str:
+def _build_status_brief(db: Database, bundle: dict[str, Any], is_hi: bool = False) -> str:
     p = bundle["profile"]
     active_sos = [s for s in bundle["sos_events"] if s["active"]]
     duress_count = sum(1 for s in active_sos if s.get("duress_triggered"))
@@ -341,251 +535,329 @@ def _build_status_brief(db: Database, bundle: dict[str, Any]) -> str:
     unfiled_scams = sum(1 for s in bundle["scam_scans"] if s["verdict"] == "Scam" and not s.get("reported_1930"))
     open_refs = [r for r in bundle["referrals"] if r["status"] in ("Referred", "In Transit")]
     latest_vital = bundle["recovery_vitals"][-1] if bundle["recovery_vitals"] else None
+    chain = db.verify_audit_chain()
+    sec = bundle["sos_security"]
+    if is_hi:
+        vital_str = (
+            f"ब्लड प्रेशर {latest_vital['systolic']}/{latest_vital['diastolic']}, SpO2 {latest_vital['spo2']}%, ज़ोन {latest_vital['escalation_zone']}"
+            if latest_vital
+            else "अभी कोई रीडिंग नहीं"
+        )
+        return (
+            f"{p['full_name']} के लिए ताज़ा स्थिति (स्पेस {bundle['workspace_id']}):\n"
+            f"• SOS सुरक्षा: {len(active_sos)} सक्रिय SOS ({duress_count} ड्यूरेस), Safe-PIN लॉक {'चालू' if sec['pin_lock_enabled'] else 'बंद'}।\n"
+            f"• स्कैम शील्ड: {scam_count} संदिग्ध मामले ({unfiled_scams} अभी 1930 में दर्ज नहीं), {len(bundle['threat_blocklist'])} आइटम ब्लॉक।\n"
+            f"• रेफ़रल: {len(bundle['referrals'])} में से {len(open_refs)} ट्रांसफ़र खुले हैं।\n"
+            f"• रिकवरी वाइटल्स: {vital_str}।\n"
+            f"• ऐप सुरक्षा: WAF चालू, ऑडिट चेन {'सत्यापित सुरक्षित' if chain['valid'] else 'ध्यान ज़रूरी'}।"
+        )
     vital_str = (
-        f"BP {latest_vital['systolic']}/{latest_vital['diastolic']}, "
-        f"SpO2 {latest_vital['spo2']}%, Zone {latest_vital['escalation_zone']}"
+        f"BP {latest_vital['systolic']}/{latest_vital['diastolic']}, SpO2 {latest_vital['spo2']}%, Zone {latest_vital['escalation_zone']}"
         if latest_vital
         else "No vitals yet"
     )
-    chain = db.verify_audit_chain()
-    sec = bundle["sos_security"]
     return (
-        f"Workspace {bundle['workspace_id']} status for {p['full_name']} ({p['age']}y, Blood {p['blood_group']}, ABHA {p['abha_id']}):\n"
-        f"• SOS Guard: {len(active_sos)} active SOS ({duress_count} duress), Safe-PIN Lock {'ON' if sec['pin_lock_enabled'] else 'OFF'}.\n"
-        f"• Scam Shield: {scam_count} scam(s) flagged ({unfiled_scams} unfiled to 1930), {len(bundle['threat_blocklist'])} item(s) quarantined.\n"
-        f"• Referrals: {len(open_refs)} open transfer(s) out of {len(bundle['referrals'])} total.\n"
-        f"• Recovery: {vital_str}.\n"
-        f"• App Security: OWASP WAF active, SHA-256 Audit Chain {'VERIFIED' if chain['valid'] else 'ALERT'} ({chain['checked_entries']} entries)."
+        f"Live summary for **{p['full_name']}** (Workspace `{bundle['workspace_id']}`, Blood `{p['blood_group']}`):\n"
+        f"• **SOS Guard:** {len(active_sos)} active SOS ({duress_count} duress), Safe-PIN Lock {'ON' if sec['pin_lock_enabled'] else 'OFF'}.\n"
+        f"• **Scam Shield:** {scam_count} scam(s) caught ({unfiled_scams} unfiled to 1930), {len(bundle['threat_blocklist'])} item(s) blocked.\n"
+        f"• **Referrals:** {len(open_refs)} open transfer(s) out of {len(bundle['referrals'])} total.\n"
+        f"• **Recovery:** {vital_str}.\n"
+        f"• **App Security:** OWASP WAF active, SHA-256 Audit Chain {'VERIFIED' if chain['valid'] else 'ALERT'} ({chain['checked_entries']} entries)."
     )
 
 
 def get_assistant_capabilities() -> dict[str, Any]:
+    cloud_tts = bool(
+        os.environ.get("GEMINI_API_KEY", "").strip()
+        or os.environ.get("ELEVENLABS_API_KEY", "").strip()
+        or (os.environ.get("AZURE_SPEECH_KEY", "").strip() and os.environ.get("AZURE_SPEECH_REGION", "").strip())
+        or (os.environ.get("OPENAI_TTS_ALLOW_LEGACY", "").strip() == "1" and os.environ.get("OPENAI_API_KEY", "").strip())
+    )
+    k_status = get_knowledge_provider_status()
     return {
         "name": "Raksha Mitra",
-        "cloud_tts": bool(os.environ.get("OPENAI_API_KEY", "").strip()),
+        "version": "2.0 (2026 Grounded World Intelligence)",
+        "cloud_tts": cloud_tts,
+        "knowledge_engines": k_status,
         "modes": [
-            "Interactive Enquiring Scam Investigator",
-            "Senior Citizen Guided App Tour",
-            "App Action Executor",
-            "Live Internet Knowledge Search",
-            "Natural Human Female Vocalics",
+            "World-Knowledge Web-Grounded AI (Any Topic)",
+            "Proactive Multi-Turn Scam Enquiry",
+            "Live Weather, Currency, Drug Label & Math Engine",
+            "App Action Executor & Senior Voice-Guided Tour",
+            "Natural Female Neural Vocalics",
         ],
         "features_covered": [v["title"] for v in APP_FEATURE_GUIDE.values()],
         "sample_commands": [
-            "Start the senior guided app tour",
-            "I got a suspicious scam message, can you check it?",
-            "Check if this SMS is a scam: Dial *401*9876543210# for KYC",
-            "Audit UPI upi://pay?pa=sbi-refund@ybl&am=25000&tn=Verify%201",
+            "Start the guided tour",
+            "Someone sent me a KYC message — is it a scam?",
+            "Weather in Baraut today",
+            "100 USD to INR",
+            "What is 18% of 4500?",
+            "Tell me about Clopidogrel warnings",
             "Send silent SOS right now",
-            "Arm 15 minute safety check-in timer",
-            "Find best hospital for Cardiology blood B+",
-            "Log vitals BP 134/82 SpO2 97 sugar 120",
-            "Verify SHA-256 audit chain",
-            "What is Digital Arrest and how does 1930 work?",
+            "Summarize my full workspace status",
+            "Switch to Hindi and read page aloud",
         ],
     }
 
 
-def _prepare_tts_text(raw_text: str) -> str:
-    txt = str(raw_text or "").strip()
-    txt = re.sub(r"[✓✅⚠️🛡🌐↗🔍💬📋🔊▶🔇]", " ", txt)
-    txt = txt.replace("**", "").replace("`", "")
-    txt = re.sub(r"₹\s?([\d,]+(?:\.\d+)?)", r"\1 rupees", txt)
-    txt = re.sub(r"\b1930\b", "19 30", txt)
-    txt = re.sub(r"\b112\b", "1 1 2", txt)
-    txt = re.sub(r"\b108\b", "1 0 8", txt)
-    txt = re.sub(r"\b14567\b", "1 4 5 6 7", txt)
-    txt = txt.replace("*401*", "star 4 0 1 star").replace("**21*", "star star 2 1 star").replace("##002#", "hash hash 0 0 2 hash")
-    txt = re.sub(r"\s*\n+\s*", ". ", txt)
-    txt = re.sub(r"\s+", " ", txt).strip()
-    return txt[:1400]
-
-
-def synthesize_neural_speech(text: str, speed: float = 1.0) -> tuple[bytes, str] | None:
-    """Optionally synthesize studio female AI speech (OpenAI tts-1/gpt-4o-mini-tts nova) when OPENAI_API_KEY is configured."""
-    api_key = os.environ.get("OPENAI_API_KEY", "").strip()
-    clean = _prepare_tts_text(text)
-    if not api_key or not clean:
+def synthesize_neural_speech(
+    text: str,
+    speed: float = 1.0,
+    lang: str = "en-IN",
+    tone: str = "warm",
+) -> tuple[bytes, str] | None:
+    """
+    Studio neural female TTS (zero pip deps):
+      1. Gemini 3.8 Flash-Lite TTS (Interactions API, speech_metadata separate from transcript)
+      2. Azure AI Speech Neural SSML (en-IN-NeerjaIndicNeural / hi-IN-SwaraNeural)
+      3. ElevenLabs Multilingual v2
+      4. Legacy OpenAI TTS ONLY if OPENAI_TTS_ALLOW_LEGACY=1 (deprecated Oct 2026; Jan 6 2027 shutdown)
+    """
+    clean = str(text or "").strip()[:1200]
+    if not clean:
         return None
-    safe_speed = max(0.75, min(1.3, float(speed or 1.0)))
-    model = os.environ.get("OPENAI_TTS_MODEL", "tts-1").strip() or "tts-1"
-    payload_obj: dict[str, Any] = {
-        "model": model,
-        "input": clean,
-        "voice": os.environ.get("OPENAI_TTS_VOICE", "nova"),
-        "speed": safe_speed,
-        "response_format": "mp3",
-    }
-    if model.startswith("gpt-4o"):
-        payload_obj["instructions"] = (
-            "Speak as a warm, compassionate, natural human female companion helping senior citizens. "
-            "Use gentle conversational pauses, caring warmth, rising inflection on questions, and calm clarity on safety warnings."
+    safe_speed = max(0.78, min(1.25, float(speed or 1.0)))
+    is_hi = str(lang or "en-IN").lower().startswith("hi")
+
+    # 1. Gemini 3.8 Flash-Lite TTS (Interactions API)
+    gem_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if gem_key:
+        tts_model = os.environ.get("GEMINI_TTS_MODEL", "gemini-3.8-flash-lite-tts").strip() or "gemini-3.8-flash-lite-tts"
+        tts_voice = os.environ.get("GEMINI_TTS_VOICE", "Kore").strip() or "Kore"
+        style_desc = (
+            "calm, steady, protective, speaking slowly"
+            if tone == "alert"
+            else ("curious, warm, conversational" if tone == "curious" else "warm, gentle, empathetic, conversational")
         )
-    body = json.dumps(payload_obj).encode("utf-8")
-    req = urllib.request.Request(
-        "https://api.openai.com/v1/audio/speech",
-        data=body,
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=8.0) as resp:
-            audio = resp.read()
-            if audio:
-                return audio, "audio/mpeg"
-    except (urllib.error.URLError, ValueError, TimeoutError, OSError):
-        return None
+        payload = {
+            "model": tts_model,
+            "input": [{
+                "role": "user",
+                "content": [{
+                    "type": "text",
+                    "text": clean,
+                    "annotations": [{"type": "speech_metadata", "style": style_desc}],
+                }],
+            }],
+            "response_format": {"type": "audio", "mime_type": "audio/wav"},
+            "generation_config": {"speech_config": [{"voice": tts_voice}]},
+        }
+        try:
+            req = urllib.request.Request(
+                "[https://generativelanguage.googleapis.com/v1beta/interactions](https://generativelanguage.googleapis.com/v1beta/interactions)",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json", "x-goog-api-key": gem_key},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=8.5) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            b64_audio = ((data.get("output_audio") or {}).get("data")) or ""
+            if not b64_audio:
+                for step in (data.get("steps") or []):
+                    if step.get("type") == "model_output":
+                        for c_item in (step.get("content") or []):
+                            if c_item.get("type") == "audio" and c_item.get("data"):
+                                b64_audio = c_item["data"]
+            if b64_audio:
+                return base64.b64decode(b64_audio), "audio/wav"
+        except (urllib.error.URLError, ValueError, KeyError, TimeoutError, OSError, TypeError):
+            pass
+
+    # 2. Azure AI Speech Neural SSML (strongest Indian English/Hindi female prosody)
+    az_key = os.environ.get("AZURE_SPEECH_KEY", "").strip()
+    az_reg = os.environ.get("AZURE_SPEECH_REGION", "").strip()
+    if az_key and az_reg:
+        voice_name = (
+            os.environ.get("AZURE_TTS_VOICE_HI", "hi-IN-SwaraNeural")
+            if is_hi
+            else os.environ.get("AZURE_TTS_VOICE_EN", "en-IN-NeerjaIndicNeural")
+        )
+        style = "empathetic" if tone in ("warm", "reassuring") else ("calm" if tone == "curious" else "serious")
+        rate_pct = f"{round((safe_speed - 1.0) * 100):+d}%"
+        pitch_str = "+2%" if tone in ("warm", "curious") else ("-2%" if tone == "alert" else "0%")
+        ssml = (
+            f"<speak version='1.0' xmlns='[http://www.w3.org/2001/10/synthesis](http://www.w3.org/2001/10/synthesis)' "
+            f"xmlns:mstts='[https://www.w3.org/2001/mstts](https://www.w3.org/2001/mstts)' xml:lang='{'hi-IN' if is_hi else 'en-IN'}'>"
+            f"<voice name='{voice_name}'>"
+            f"<mstts:express-as style='{style}'>"
+            f"<prosody rate='{rate_pct}' pitch='{pitch_str}'>{xml_escape(clean)}</prosody>"
+            f"</mstts:express-as></voice></speak>"
+        ).encode("utf-8")
+        try:
+            req = urllib.request.Request(
+                f"https://{az_reg}[.tts.speech.microsoft.com/cognitiveservices/v1](https://.tts.speech.microsoft.com/cognitiveservices/v1)",
+                data=ssml,
+                headers={
+                    "Ocp-Apim-Subscription-Key": az_key,
+                    "Content-Type": "application/ssml+xml",
+                    "X-Microsoft-OutputFormat": "audio-24khz-48kbitrate-mono-mp3",
+                    "User-Agent": "RakshaCareLink/2.0",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=8.0) as resp:
+                audio = resp.read()
+                if audio:
+                    return audio, "audio/mpeg"
+        except (urllib.error.URLError, ValueError, TimeoutError, OSError):
+            pass
+
+    # 3. ElevenLabs Multilingual v2
+    el_key = os.environ.get("ELEVENLABS_API_KEY", "").strip()
+    if el_key:
+        el_voice = os.environ.get("ELEVENLABS_VOICE_ID", "EXAVITQu4vr4xnSDxMaL").strip()
+        try:
+            req = urllib.request.Request(
+                f"[https://api.elevenlabs.io/v1/text-to-speech/](https://api.elevenlabs.io/v1/text-to-speech/){urllib.parse.quote(el_voice)}",
+                data=json.dumps({
+                    "text": clean,
+                    "model_id": os.environ.get("ELEVENLABS_MODEL", "eleven_multilingual_v2"),
+                    "voice_settings": {
+                        "stability": 0.42 if tone in ("warm", "curious") else 0.58,
+                        "similarity_boost": 0.78,
+                        "style": 0.35,
+                        "use_speaker_boost": True,
+                        "speed": safe_speed,
+                    },
+                }).encode("utf-8"),
+                headers={"xi-api-key": el_key, "Content-Type": "application/json", "Accept": "audio/mpeg"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=9.0) as resp:
+                audio = resp.read()
+                if audio:
+                    return audio, "audio/mpeg"
+        except (urllib.error.URLError, ValueError, TimeoutError, OSError):
+            pass
+
+    # 4. Optional legacy OpenAI speech endpoint (deprecated Oct 2026; shutdown scheduled Jan 6 2027)
+    oai_key = os.environ.get("OPENAI_API_KEY", "").strip()
+    if oai_key and os.environ.get("OPENAI_TTS_ALLOW_LEGACY", "").strip() == "1":
+        try:
+            req = urllib.request.Request(
+                "[https://api.openai.com/v1/audio/speech](https://api.openai.com/v1/audio/speech)",
+                data=json.dumps({
+                    "model": os.environ.get("OPENAI_TTS_MODEL", "tts-1"),
+                    "input": clean,
+                    "voice": os.environ.get("OPENAI_TTS_VOICE", "nova"),
+                    "speed": safe_speed,
+                    "response_format": "mp3",
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {oai_key}"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=8.0) as resp:
+                audio = resp.read()
+                if audio:
+                    return audio, "audio/mpeg"
+        except (urllib.error.URLError, ValueError, TimeoutError, OSError):
+            pass
+
     return None
 
 
-def _has_verifiable_scam_material(raw: str) -> bool:
-    """Return True when input includes an actual URL, UPI URI/VPA, phone/USSD, file, quote, or colon payload."""
-    txt = str(raw or "").strip()
-    if re.search(r"https?://[^\s]+|www\.[^\s]+", txt, re.I):
-        return True
-    if re.search(r"\b[a-z0-9][a-z0-9-]{1,}\.(?:com|in|xyz|top|tk|ml|ga|cf|click|info|net|org|co|ly|gd|io|me|app|buzz|loan|work|shop|online|vip|site)(?:/[^\s]*)?", txt, re.I):
-        return True
-    if re.search(r"upi://pay\?[^\s]+|\b[a-z0-9._-]{2,}@[a-z0-9]{2,}\b", txt, re.I):
-        return True
-    if re.search(r"(\*401\*|\*\*21\*|\*\*61\*|\*\*67\*|##002#|\b[A-Z]{2}-[A-Z0-9]{4,8}-[GSTP]\b)", txt):
-        return True
-    if re.search(r"(?:\+?\d[\d\-\s]{6,}\d)", txt):
-        return True
-    if re.search(r"\b[A-Za-z0-9_.\-]+\.(?:apk|exe|bat|scr|vbs|ps1|msi)\b", txt, re.I):
-        return True
-    if re.search(r'["\'][^"\']{10,}["\']', txt):
-        return True
-    m_colon = re.search(r":\s*(.{12,})$", txt)
-    if m_colon:
-        return True
-    return False
-
-
-def _set_pending_enquiry(workspace_id: str, pending: dict[str, Any] | None) -> None:
-    with _ENQUIRY_LOCK:
-        if pending:
-            _WORKSPACE_PENDING_ENQUIRY[workspace_id] = pending
-        else:
-            _WORKSPACE_PENDING_ENQUIRY.pop(workspace_id, None)
-
-
-def _get_pending_enquiry(workspace_id: str, ctx: dict[str, Any]) -> dict[str, Any] | None:
-    explicit = ctx.get("pending_enquiry")
-    if isinstance(explicit, dict) and explicit.get("type"):
-        return explicit
-    with _ENQUIRY_LOCK:
-        return _WORKSPACE_PENDING_ENQUIRY.get(workspace_id)
-
-
-def _run_scam_inspection(
+def _run_artifact_inspection(
     db: Database,
     raw: str,
-    low: str,
     client_ip: str,
-    actions: list[dict[str, Any]],
-    executed: list[str],
-    force_message_scan: bool = False,
-) -> tuple[str, dict[str, Any], bool, dict[str, Any] | None, list[dict[str, str]]]:
-    """Inspect a concrete scam SMS, link, UPI handle/QR, caller number, or .apk filename and ask smart follow-ups."""
+    is_hi: bool,
+) -> tuple[dict[str, Any], list[str], str, dict[str, Any]]:
+    arts = _extract_artifact(raw)
+    executed: list[str] = []
     blocklist = db.get_blocklist()
 
-    if ("upi://" in low or re.search(r"\b[a-z0-9._-]{2,}@[a-z0-9]{2,}\b", raw, re.I)) and not force_message_scan:
-        upi_m = re.search(r"(upi://pay\?[^\s]+|\b[a-z0-9._-]{2,}@[a-z0-9]{2,}\b)", raw, re.I)
-        target = upi_m.group(1) if upi_m else raw
+    if arts["upi_uri"] or (arts["vpa"] and not arts["url"] and len(raw) < 120):
+        target = arts["upi_uri"] or arts["vpa"]
         res = inspect_upi_payload(target, context=raw, blocklist=blocklist)
         db.log_audit("ASSISTANT_UPI", f"INSPECT_UPI_{res['verdict'].upper().replace(' ', '_')}", target[:40], client_ip, "OK")
-        actions.append({"type": "navigate", "mode": "raksha"})
-        executed.append(f"Audited UPI payload ({res['verdict']} {res['risk_score']}/100)")
-        reply_txt = (
-            f"UPI Audit Result: {res['verdict'].upper()} ({res['risk_score']}/100).\n"
-            f"{res['plain_explanation']}\n"
-            f"Signals Detected: {', '.join(res['indicators'])}.\n\n"
-            "Quick Follow-up: Did you already scan a QR code or enter your UPI PIN for this request? Tell me Yes or No so I can guide your next safeguard step."
+        executed.append(f"Audited UPI ({res['verdict']} {res['risk_score']}/100)")
+        exp = res["hindi_explanation"] if is_hi else res["plain_explanation"]
+        summary = (
+            f"**UPI जांच परिणाम — {res['verdict'].upper()} ({res['risk_score']}/100):**\n{exp}\nसंकेत: {', '.join(res['indicators'])}।"
+            if is_hi
+            else f"**UPI Audit Result — {res['verdict'].upper()} (Risk {res['risk_score']}/100):**\n{exp}\nSignals: {', '.join(res['indicators'])}."
         )
-        pending = {"type": "awaiting_scam_impact", "verdict": res["verdict"], "target": target[:60]}
-        sugs = [
-            {"label": "No, I didn't enter PIN", "prompt": "No, I have not clicked or entered my PIN"},
-            {"label": "Yes, money debited!", "prompt": "Yes, I entered my PIN and money got debited"},
-            {"label": "Check another link", "prompt": "I want to check another suspicious message"},
-        ]
-        return reply_txt, res, False, pending, sugs
+        return res, executed, summary, {"primary_target": res.get("vpa") or target, "target_type": "UPI ID"}
 
-    # Bare caller ID / USSD / .apk / TRAI header inspection when not phrased as full SMS/link classification
-    is_bare_caller_or_apk = bool(
-        not force_message_scan
-        and not re.search(r"https?://|www\.", raw, re.I)
-        and (
-            re.search(r"\b(check|screen|scan)\b.*\b(caller|number|apk|exe|ussd|header)\b", low)
-            or re.fullmatch(r"\s*(?:\+?\d[\d\-\s]{6,}\d|[A-Za-z0-9_.\-]+\.(?:apk|exe|bat|scr)|[A-Z]{2}-[A-Z0-9]{4,8}-[GSTP]|[\*#]\d{2,4}[^\s]*)\s*", raw)
-        )
-    )
-    if is_bare_caller_or_apk:
-        cand_m = re.search(r"(\*401\*[^\s]+|\*\*21\*[^\s]+|\+?\d[\d\-\s]{6,}\d|[A-Za-z0-9_.\-]+\.(?:apk|exe|bat|scr)|[A-Z]{2}-[A-Z0-9]{4,8}-[GSTP])", raw)
-        target = cand_m.group(1).strip() if cand_m else raw
+    if (arts["ussd"] or arts["apk"] or arts["header"] or arts["phone"]) and not arts["url"] and len(raw) < 120:
+        target = arts["ussd"] or arts["apk"] or arts["header"] or arts["phone"]
         res = inspect_caller_or_apk(target, context=raw, blocklist=blocklist)
         db.log_audit("ASSISTANT_CALLER", f"SCREEN_{res['verdict'].upper().replace(' ', '_')}", target[:40], client_ip, "OK")
-        actions.append({"type": "navigate", "mode": "raksha"})
-        executed.append(f"Screened caller/file ({res['verdict']} {res['risk_score']}/100)")
-        extra = ""
-        if ".apk" in low or ".exe" in low:
-            extra = " Never open or install this file — it can steal SMS OTPs."
-        elif "*401*" in low or "**21*" in low:
-            extra = " If you already dialed it, dial ##002# right now to clear call forwarding."
-        reply_txt = (
-            f"Caller / APK Guard: {res['verdict'].upper()} ({res['risk_score']}/100) for '{target}'.\n"
-            f"{res['plain_explanation']}{extra}\n"
-            f"Signals: {', '.join(res['indicators'])}.\n\n"
-            "Follow-up Check: Did you install the file, dial the code, or share an OTP on that call?"
+        executed.append(f"Screened {target[:24]} ({res['verdict']} {res['risk_score']}/100)")
+        exp = res["hindi_explanation"] if is_hi else res["plain_explanation"]
+        t_type = "APK / File" if arts["apk"] else "Phone Number"
+        summary = (
+            f"**कॉलर / फ़ाइल जांच — {res['verdict'].upper()} ({res['risk_score']}/100):**\n{exp}\nसंकेत: {', '.join(res['indicators'])}।"
+            if is_hi
+            else f"**Caller / File Check — {res['verdict'].upper()} (Risk {res['risk_score']}/100):**\n{exp}\nSignals: {', '.join(res['indicators'])}."
         )
-        pending = {"type": "awaiting_scam_impact", "verdict": res["verdict"], "target": target[:60]}
-        sugs = [
-            {"label": "No, blocked it in time", "prompt": "No, I didn't click or install anything"},
-            {"label": "Yes, I installed / dialed", "prompt": "Yes, I dialed the code or installed the file"},
-            {"label": f"Block {target[:20]}", "prompt": f"Block {target}"},
-        ]
-        return reply_txt, res, False, pending, sugs
+        return res, executed, summary, {"primary_target": target, "target_type": t_type}
 
-    payload_txt = re.sub(
-        r"^(?:check|scan|classify|verify)\s+(?:if\s+)?(?:this\s+)?(?:message|sms|link|url|text|whatsapp)?\s*(?:is\s+a\s+scam)?\s*[:\-]?\s*",
-        "",
-        raw,
-        flags=re.I,
-    ).strip() or raw
-    res = classify_scam_input("Assistant Scan", payload_txt, blocklist=blocklist)
+    res = classify_scam_input("Assistant Scan", raw, url_hint=arts["url"], blocklist=blocklist)
     sid, case_id = db.save_scam_scan(res)
     db.log_audit("ASSISTANT_SCAM", f"CLASSIFY_{res['verdict'].upper().replace(' ', '_')}", case_id, client_ip, "OK")
-    actions.append({"type": "navigate", "mode": "raksha"})
-    executed.append(f"Scanned message -> Case {case_id} ({res['verdict']} {res['risk_score']}/100)")
-
-    advice_lines = [res["plain_explanation"]]
-    if "*401*" in low or "**21*" in low:
-        advice_lines.append("If dialed, dial ##002# immediately on your phone keypad to cancel call forwarding.")
-    if ".apk" in low:
-        advice_lines.append("Delete any downloaded .apk file without installing it.")
-
-    reply_txt = (
-        f"Case {case_id}: Verdict is {res['verdict'].upper()} (Risk {res['risk_score']}/100).\n"
-        f"{' '.join(advice_lines)}\n"
-        f"Signals Detected: {', '.join(res['indicators'])}.\n"
-        f"Evidence Seal: {res['evidence_hash'][:16]}.\n\n"
-        "Two quick questions for your safety:\n"
-        "1. Have you tapped any link, installed an app, or dialed any code from this message?\n"
-        "2. Did you share an OTP, UPI PIN, or transfer any money?\n"
-        "Reply Yes or No so I can guide your next step (like 1930 Golden-Hour freeze or blocking the sender)."
+    executed.append(f"Scanned -> Case {case_id} ({res['verdict']} {res['risk_score']}/100)")
+    exp = res["hindi_explanation"] if is_hi else res["plain_explanation"]
+    summary = (
+        f"**केस `{case_id}` — परिणाम: {res['verdict'].upper()} (जोखिम {res['risk_score']}/100):**\n{exp}\nमुख्य संकेत: {', '.join(res['indicators'])}।"
+        if is_hi
+        else f"**Case `{case_id}` — Verdict: {res['verdict'].upper()} (Risk {res['risk_score']}/100):**\n{exp}\nWhy flagged: {', '.join(res['indicators'])}."
     )
-    pending = {
-        "type": "awaiting_scam_impact",
-        "case_id": case_id,
-        "verdict": res["verdict"],
-        "target": res.get("extracted_url") or payload_txt[:60],
-    }
-    sugs = [
-        {"label": "No, didn't click or pay", "prompt": "No, I haven't clicked or shared any PIN or OTP"},
-        {"label": "Yes, shared OTP / clicked", "prompt": "Yes, I clicked the link or shared an OTP"},
-        {"label": "Yes, money was debited!", "prompt": "Yes, money was debited from my bank"},
-        {"label": "Check another link", "prompt": "I want to check another suspicious link"},
-    ]
-    return reply_txt, {"id": sid, "case_id": case_id, **res}, True, pending, sugs
+    primary = res.get("extracted_url") or arts["phone"] or arts["vpa"] or ""
+    t_type = "Domain / URL" if res.get("extracted_url") else ("UPI ID" if arts["vpa"] else "Phone Number")
+    return {"id": sid, "case_id": case_id, **res}, executed, summary, {"primary_target": primary, "target_type": t_type}
+
+
+def _ask_scam_material_prompt(cat: str, en_hint: str, hi_hint: str, is_hi: bool) -> tuple[str, list[str], dict[str, Any]]:
+    state = {"flow": "scam_enquiry", "step": "awaiting_artifact", "category": cat, "slots": {}}
+    if is_hi:
+        intro = f"सावधान — {hi_hint}\n\n" if hi_hint else "चिंता न करें, मैं तुरंत जांच करने के लिए तैयार हूँ। कृपया किसी लिंक पर क्लिक न करें और कोई OTP या PIN साझा न करें।\n\n"
+        msg = (
+            intro + "सही जांच के लिए इनमें से जो भी हो, यहाँ भेज दीजिए:\n"
+            "• संदिग्ध वेबसाइट **लिंक (URL)**\n"
+            "• पूरा **SMS या WhatsApp मैसेज**\n"
+            "• **UPI ID या `upi://pay?...` QR टेक्स्ट**\n"
+            "• **कॉलर नंबर**, SMS हेडर, या **`.apk` फ़ाइल नाम**\n\n"
+            "यह भी बताएँ — क्या सिर्फ़ कॉल आया था, या कोई OTP / पैसा पहले ही जा चुका है?"
+        )
+        return msg, ["सिर्फ़ फ़ोन कॉल आया था", "पैसे पहले ही कट गए", "मैंने लिंक खोला / OTP दिया", "अभी कुछ नहीं किया", "रद्द करें"], state
+
+    intro = f"Please pause for a moment — {en_hint}\n\n" if en_hint else "I'm right here to check this safely with you. Please hold off on clicking links, dialing codes, or sharing OTPs/PINs.\n\n"
+    msg = (
+        intro + "Could you paste **any of the following** so I can inspect it live?\n"
+        "• The suspicious **website link / URL**\n"
+        "• The full **SMS or WhatsApp message**\n"
+        "• The **UPI ID or `upi://pay?...` QR text**\n"
+        "• The **caller phone number**, SMS header, or **`.apk` file name**\n\n"
+        "Also let me know: was it just a phone call, or did you already share an OTP or send money?"
+    )
+    return msg, ["It was a phone call (no link)", "Money was already sent", "I clicked / shared OTP", "I haven't done anything", "Cancel check"], state
+
+
+def _ask_scam_impact_followup(summary: str, verdict: str, meta: dict[str, Any], is_hi: bool) -> tuple[str, list[str], dict[str, Any] | None]:
+    if verdict == "Likely Safe":
+        tail = (
+            "\n\nक्या इसके अलावा कुछ अजीब लगा — जैसे जल्दबाज़ी का दबाव या अनजान नंबर? चाहें तो मैं नंबर भी जांच दूँगी।"
+            if is_hi
+            else "\n\nDid anything else feel unusual — like urgency or an unknown caller? If you want me to double-check a caller number too, just paste it!"
+        )
+        return summary + tail, (["हाँ, एक नंबर भी जांचना है", "सब ठीक है, धन्यवाद"] if is_hi else ["Check a caller number too", "No, thanks — all clear"]), None
+
+    slots = {"primary_target": meta.get("primary_target", ""), "target_type": meta.get("target_type", "Domain / URL"), "verdict": verdict}
+    state = {"flow": "scam_enquiry", "step": "awaiting_impact", "category": "scanned", "slots": slots}
+    if is_hi:
+        q = (
+            "\n\n**एक ज़रूरी सवाल:** क्या आपने लिंक खोला, कोई ऐप/`.apk` इंस्टॉल किया, OTP/PIN बताया, या पैसे कट चुके हैं?\n"
+            "मैं इसे तुरंत आपकी पर्सनल ब्लॉकलिस्ट में भी जोड़ सकती हूँ।"
+        )
+        return summary + q, ["अभी कुछ नहीं किया", "OTP दिया / ऐप इंस्टॉल किया", "पैसे कट गए हैं (1930 मदद)", "इसे ब्लॉक / क्वारंटाइन करें"], state
+
+    q = (
+        "\n\n**Important check:** Did you already tap the link, install an app (like AnyDesk or an `.apk`), share an OTP/PIN, or lose any money?\n"
+        "I can also quarantine this indicator in your Personal Blocklist right away."
+    )
+    return summary + q, ["No, I haven't done anything", "Yes, shared OTP / installed app", "Yes, money was debited", "Block & quarantine this"], state
 
 
 def handle_assistant_chat(
@@ -594,106 +866,117 @@ def handle_assistant_chat(
     context: dict[str, Any] | None = None,
     client_ip: str = "127.0.0.1",
 ) -> dict[str, Any]:
-    """Understand natural language command or question, enquire missing material, execute actions, and ground with web knowledge."""
+    """Unified AI orchestrator: instant app actions, proactive safety enquiries & world-knowledge grounded answers."""
     raw = str(message or "").strip()
     low = raw.lower()
     ctx = context or {}
+    is_hi = _detect_hi(raw, ctx)
     allow_web = bool(ctx.get("allow_web", True))
+    history = _sanitize_history(ctx.get("history"))
+    pending = ctx.get("pending_enquiry") if isinstance(ctx.get("pending_enquiry"), dict) else None
+
     bundle = db.get_bundle()
     actions: list[dict[str, Any]] = []
     executed: list[str] = []
     citations: list[dict[str, str]] = []
+    sources_used: list[str] = []
     refresh_needed = False
 
     def result(
         text: str,
+        *,
         data: dict[str, Any] | None = None,
-        pending_enquiry: dict[str, Any] | None = None,
-        suggestions: list[dict[str, str]] | None = None,
-        input_placeholder: str = "",
+        tone: str = "warm",
+        suggested_replies: list[str] | None = None,
+        next_enquiry: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        _set_pending_enquiry(db.workspace_id, pending_enquiry)
         return {
             "reply": text,
+            "tone": tone,
             "actions": actions,
             "executed": executed,
             "citations": citations,
+            "sources_used": sources_used,
+            "suggested_replies": suggested_replies or [],
+            "pending_enquiry": next_enquiry,
             "refresh_needed": refresh_needed,
             "data": data or {},
-            "pending_enquiry": pending_enquiry,
-            "suggestions": suggestions or [],
-            "input_placeholder": input_placeholder,
         }
 
-    # 1. Explicit UI / Accessibility / Senior Guided Tour Commands
-    if re.search(
-        r"\b(start|open|begin|launch|show|take me)\b.*\b(guide|tour|walkthrough|tutorial)\b|\bguide me\b|\bsenior guide\b|\bhow (?:to|do i) (?:use|navigate) (?:this|the) app\b",
-        low,
-    ):
-        actions.append({"type": "start_tour", "topic": raw})
-        executed.append("Started Senior Citizen Guided App Tour")
+    # 0. Exit active enquiry cleanly
+    if pending and re.match(r"^(?:cancel|stop|never ?mind|no,? thanks|all clear|forget it|रद्द करें|सब ठीक है|धन्यवाद)\b", low):
         return result(
-            "I have started the interactive Senior Citizen Guided Tour for you! "
-            "It walks gently across every part of the app — Helplines, Scam & Link Checker, SOS Shield, Live Monitor, "
-            "Hospital Beds, Medicines, Offline Medical ID, and Security — highlighting each section with step-by-step voice guidance. "
-            "Tap Next Step anytime, or ask me if anything is unclear."
+            "बिल्कुल ठीक है! मैंने यह जांच बंद कर दी है। कभी भी मदद चाहिए तो पूछ लीजिए।"
+            if is_hi
+            else "Of course! I've closed this check. Ask me anything whenever you need help.",
+            tone="reassuring",
+            next_enquiry=None,
         )
 
-    if re.search(r"\b(switch|change|set|translate|speak)\b.*\bhindi\b|\bहिन्दी\b", low):
+    # 1. Tour, Language, Accessibility & Modal Commands
+    if re.search(r"\b(start|open|begin|show|take|run|play|replay)\b.*\b(guide|tour|walkthrough|tutorial)\b|\bगाइड\b|\bटूर\b", low):
+        mode = next((m for m in ("raksha", "monitor", "referral", "recovery", "emergency", "security") if m in low), None)
+        actions.append({"type": "start_guide_tour", "section_mode": mode})
+        executed.append("Launched Voice-Guided App Tour")
+        return result(
+            "मैंने वॉइस-गाइडेड टूर शुरू कर दिया है!" if is_hi else "Starting your voice-guided tour now — I'll walk you through every important button step by step.",
+            tone="warm",
+        )
+
+    if re.search(r"\b(switch|change|set|translate|speak)\b.*\bhindi\b|\bहिन्दी में\b", low) and len(raw) < 42:
         actions.append({"type": "set_lang", "lang": "hi"})
         executed.append("Switched interface language to Hindi")
-        return result("Switched RakshaCareLink to Hindi (हिन्दी) mode. All labels, first-aid steps, and voice prompts are now in Hindi.")
+        return result("मैंने पूरा ऐप हिन्दी में बदल दिया है। अब आप मुझसे किसी भी विषय पर हिन्दी में पूछ सकती हैं।", tone="warm")
 
-    if re.search(r"\b(switch|change|set)\b.*\benglish\b", low):
+    if re.search(r"\b(switch|change|set)\b.*\benglish\b", low) and len(raw) < 42:
         actions.append({"type": "set_lang", "lang": "en"})
         executed.append("Switched interface language to English")
-        return result("Switched RakshaCareLink back to English mode.")
+        return result("Switched RakshaCareLink back to English mode. How can I help?", tone="warm")
 
     if re.search(r"\b(larger|bigger|increase|xl)\b.*\b(font|text|size)\b|\ba\+\b", low):
         actions.append({"type": "set_font", "xl": True})
-        executed.append("Enabled XL Elder-Friendly Font")
-        return result("Enabled extra-large (A+) readable text across all screens.")
+        executed.append("Enabled XL Font")
+        return result("Extra-large text is now ON for easier reading.", tone="warm")
 
     if re.search(r"\b(normal|smaller|reset|decrease)\b.*\b(font|text|size)\b", low):
         actions.append({"type": "set_font", "xl": False})
-        executed.append("Restored standard font size")
-        return result("Restored standard text size.")
+        executed.append("Restored standard font")
+        return result("Restored standard text size.", tone="warm")
 
     if re.search(r"\b(enable|turn on|activate|toggle)\b.*\bhigh contrast\b|\bcontrast mode\b", low):
         enable = not bool(re.search(r"\b(off|disable)\b", low))
         actions.append({"type": "set_contrast", "enable": enable})
-        executed.append(f"{'Enabled' if enable else 'Disabled'} High Contrast Mode")
-        return result(f"High Contrast visual accessibility mode is now {'ON' if enable else 'OFF'}.")
+        executed.append(f"{'Enabled' if enable else 'Disabled'} High Contrast")
+        return result(f"High Contrast mode is now {'ON' if enable else 'OFF'}.", tone="warm")
 
     if re.search(r"\b(stop reading|stop voice|be quiet|mute voice)\b", low):
         actions.append({"type": "stop_reading"})
-        executed.append("Stopped Read Aloud playback")
-        return result("Stopped Read Aloud speech playback.")
+        executed.append("Stopped Read Aloud")
+        return result("Okay, I've paused Read Aloud.", tone="warm")
 
     if re.search(r"\b(read aloud|read this page|read screen|speak summary)\b", low):
         actions.append({"type": "read_aloud"})
-        executed.append("Started Natural Read Aloud on active screen")
-        return result("Reading the current screen summary aloud in a natural female voice now.")
+        executed.append("Started Read Aloud")
+        return result("Reading this screen summary aloud for you now.", tone="warm")
 
-    if re.search(r"\b(open|edit|show)\b.*\b(patient setup|profile|medical profile)\b", low):
+    if re.search(r"\b(open|edit|show)\b.*\b(patient setup|medical profile)\b", low):
         actions.append({"type": "open_profile"})
-        executed.append("Opened Patient Setup modal")
-        return result("Opened the Personalize Safety & Medical Profile editor.")
+        executed.append("Opened Patient Setup")
+        return result("Opened your Safety & Medical Profile editor.", tone="warm")
 
     if re.search(r"\b(open|show)\b.*\b(pair|qr pair|private space|family space)\b", low) and "create" not in low:
         actions.append({"type": "open_workspace"})
-        executed.append("Opened Private Space & Phone Pairing modal")
-        return result("Opened Multi-Phone & Family Workspaces so you can create a space or scan the pairing QR.")
+        executed.append("Opened Family Workspaces")
+        return result("Opened Multi-Phone & Family Workspaces for pairing.", tone="warm")
 
     if re.search(r"\b(cover screen|decoy screen|hide screen|wellness cover)\b", low):
         enable = not bool(re.search(r"\b(off|close|exit|hide cover|disable)\b", low))
-        actions.append({"type": "navigate", "mode": "raksha"})
-        actions.append({"type": "toggle_decoy", "enable": enable})
-        executed.append(f"{'Activated' if enable else 'Closed'} Discreet Cover Screen")
-        return result("Discreet Cover Screen toggled on Raksha Scam & SOS." if enable else "Closed the Discreet Cover Screen.")
+        actions.extend([{"type": "navigate", "mode": "raksha"}, {"type": "toggle_decoy", "enable": enable}])
+        executed.append(f"{'Activated' if enable else 'Closed'} Cover Screen")
+        return result("Discreet Cover Screen toggled." if enable else "Closed Cover Screen.", tone="calm")
 
-    # 2. SOS & Personal Safety Actions (check questions vs commands carefully!)
-    is_question = bool(re.match(r"^(?:what|how|why|when|explain|tell me about|does)\b", low))
+    # 2. Urgent SOS & Safety Controls
+    is_question = bool(re.match(r"^(?:what|how|why|when|who|where|explain|tell me about|does|is|are|can|kya|क्या|कैसे|क्यों|कौन|कब)\b", low))
 
     if not is_question and re.search(r"\b(silent sos|covert sos|quiet sos|send silent)\b", low):
         sos_sec = bundle["sos_security"]
@@ -703,55 +986,47 @@ def handle_assistant_chat(
             bundle["profile"], loc, None, None, redact_medical=bool(sos_sec["redact_medical_sms"]), sos_ref=sos_ref
         )
         sos_id = db.create_sos(
-            "Raksha Mitra Silent SOS",
-            None,
-            None,
-            loc,
-            sms_payload,
-            silent_mode=True,
-            redact_medical=bool(sos_sec["redact_medical_sms"]),
-            sos_ref=sos_ref,
+            "Raksha Mitra Silent SOS", None, None, loc, sms_payload,
+            silent_mode=True, redact_medical=bool(sos_sec["redact_medical_sms"]), sos_ref=sos_ref,
         )
         db.log_audit("ASSISTANT_SOS", "TRIGGER_SILENT_SOS", sos_ref, client_ip, "ACTIVE")
         refresh_needed = True
         actions.append({"type": "navigate", "mode": "raksha"})
-        executed.append(f"Dispatched Silent Covert SOS ({sos_ref})")
+        executed.append(f"Dispatched Silent SOS ({sos_ref})")
         return result(
-            f"Silent Covert SOS ({sos_ref}) dispatched with zero sound or countdown. Caregivers see it on Live Monitor immediately. Offline SMS prepared: {sms_payload}\n\n"
-            "Are you in a safe spot right now? Reply if you want me to open Cover Screen so nobody sees this alert.",
-            {"sos_id": sos_id, "sos_ref": sos_ref},
-            suggestions=[
-                {"label": "Activate Cover Screen", "prompt": "Turn on cover screen"},
-                {"label": "Resolve SOS later", "prompt": "Resolve active SOS"},
-            ],
+            f"Silent SOS ({sos_ref}) sent quietly with no sound. Family monitor sees it right away. Stay safe."
+            if not is_hi
+            else f"साइलेंट SOS ({sos_ref}) चुपचाप भेज दिया गया है। परिवार के मॉनिटर पर यह तुरंत दिख रहा है। सुरक्षित रहें।",
+            data={"sos_id": sos_id, "sos_ref": sos_ref},
+            tone="alert",
         )
 
     if not is_question and re.search(r"\b(trigger sos|send sos|emergency sos|help me sos|activate sos)\b", low):
         actions.append({"type": "open_sos_countdown"})
-        executed.append("Opened 5-Second SOS Countdown")
-        return result("Opened the 5-second Emergency SOS countdown! Tap Cancel within 5 seconds if this was accidental, or Send Now.")
+        executed.append("Opened 5s SOS Countdown")
+        return result("Opening the 5-second Emergency SOS countdown! Tap Cancel if accidental or Send Now for immediate dispatch.", tone="alert")
 
     if not is_question and re.search(r"\b(resolve|clear|cancel|close|mark)\b.*\bsos\b", low):
         active_sos = [s for s in bundle["sos_events"] if s["active"]]
         if not active_sos:
-            return result("There is currently no active SOS alert to resolve.")
+            return result("Good news — there is no active SOS alert right now.", tone="reassuring")
         pin = _extract_pin(raw)
         res = db.resolve_sos(active_sos[0]["id"], pin=pin, client_ip=client_ip)
         if not res.get("ok"):
-            return result(f"Could not resolve SOS: {res.get('error')}. Include your Safe-PIN like: 'resolve SOS with PIN 1234'.")
+            return result(f"Could not resolve SOS: {res.get('error')}. Include your Safe-PIN like: 'resolve SOS with PIN 1234'.", tone="alert")
         refresh_needed = True
         executed.append("Processed SOS resolution")
         if res.get("duress_silent"):
             actions.append({"type": "mask_sos", "sos_id": active_sos[0]["id"]})
-            return result("SOS cleared safely on this screen.")
+            return result("SOS cleared safely on this screen.", tone="calm")
         db.log_audit("ASSISTANT_SOS", "RESOLVE_SOS", f"sos_{active_sos[0]['id']}", client_ip, "RESOLVED")
-        return result("Active SOS alert marked safe and resolved cleanly.")
+        return result("Active SOS alert resolved safely.", tone="reassuring")
 
     if not is_question and re.search(r"\b(distress siren|play siren|sound siren|turn on siren|stop siren)\b", low):
         enable = not bool(re.search(r"\b(stop|off|mute|disable)\b", low))
         actions.append({"type": "toggle_siren", "enable": enable})
         executed.append(f"{'Started' if enable else 'Stopped'} Distress Siren")
-        return result(f"Distress audio siren {'activated' if enable else 'stopped'}.")
+        return result(f"Distress siren {'activated' if enable else 'stopped'}.", tone="alert" if enable else "reassuring")
 
     if not is_question and re.search(r"\b(arm|start|set)\b.*\b(timer|check-?in|dead-?man|watch)\b", low):
         dur_secs = 300
@@ -764,227 +1039,317 @@ def handle_assistant_chat(
         item = db.create_safety_checkin("Raksha Mitra Safety Watch", dur_secs, client_ip=client_ip)
         refresh_needed = True
         actions.append({"type": "navigate", "mode": "raksha"})
-        executed.append(f"Armed Dead-Man Check-In Timer ({dur_secs}s)")
-        return result(
-            f"Armed Dead-Man's Safety Check-In Timer for {dur_secs} seconds (expires {item['expires_at']}). Confirm before expiry or SOS triggers automatically.",
-            item,
-        )
+        executed.append(f"Armed Safety Timer ({dur_secs}s)")
+        return result(f"Armed your Safety Check-In Timer for {dur_secs} seconds. Check in before expiry or an SOS triggers automatically.", data=item, tone="calm")
 
     if not is_question and re.search(r"\b(confirm check-?in|i'?m safe|check in safe)\b", low):
         armed = [c for c in bundle["safety_checkins"] if c["status"] == "ARMED"]
         if not armed:
-            return result("No armed safety check-in timer is currently active.")
-        pin = _extract_pin(raw)
-        res = db.confirm_safety_checkin(armed[0]["id"], pin=pin, client_ip=client_ip)
+            return result("No armed safety timer is active right now.", tone="warm")
+        res = db.confirm_safety_checkin(armed[0]["id"], pin=_extract_pin(raw), client_ip=client_ip)
         if not res.get("ok"):
-            return result(f"Could not confirm check-in: {res.get('error')}")
+            return result(f"Could not confirm check-in: {res.get('error')}", tone="alert")
         refresh_needed = True
-        executed.append("Confirmed Dead-Man Safety Check-In")
-        return result("Safety check-in confirmed! Your Dead-Man watchdog timer is now cleared.")
+        executed.append("Confirmed Check-In Safe")
+        return result("Safety check-in confirmed! Timer cleared.", tone="reassuring")
 
-    if not is_question and re.search(r"\bset\b.*\bsafe ?pin\b", low):
-        pin = _extract_pin(raw) or (re.search(r"\b(\d{4,8})\b", raw).group(1) if re.search(r"\b(\d{4,8})\b", raw) else "")
-        if not pin:
-            return result("Specify a 4-8 digit PIN, e.g., 'Set Safe PIN to 1234'.")
-        ok, msg, _, sec_pub = db.update_sos_security({"safe_pin": pin, "pin_lock_enabled": True}, client_ip=client_ip)
-        refresh_needed = ok
-        if ok:
-            actions.append({"type": "navigate", "mode": "raksha"})
-            executed.append("Configured & Armed Family Safe-PIN Lock")
-        return result(msg if ok else f"Could not update Safe-PIN: {msg}", sec_pub)
+    # 3. Active Multi-Turn Enquiry Continuation
+    if pending:
+        flow = pending.get("flow")
+        step = pending.get("step")
+        slots = dict(pending.get("slots") or {})
+        breaks_out = bool(re.search(r"\b(verify|check)\b.*\baudit\b|\bopen (?:home|monitor|referral|recovery|security|emergency)\b|\breset demo\b|\bstatus\b|\bweather\b|\bto inr\b", low))
 
-    # 3. Hard Threat Actions & Concrete Verification Commands
+        if not breaks_out and flow == "scam_enquiry":
+            if re.search(r"\b(money|paisa|rupee|debited|transferred|lost|sent money|paid|cut|पैसे|रुपये|कट गए|भेज दिए)\b", low) and not _extract_artifact(raw)["url"] and not _extract_artifact(raw)["upi_uri"]:
+                actions.append({"type": "navigate", "mode": "raksha"})
+                executed.append("Activated 1930 Golden-Hour Guide")
+                msg = (
+                    "तुरंत शांत होकर ये कदम उठाएँ:\n"
+                    "1. कॉल काट दें और AnyDesk या स्क्रीन-शेयर बंद करें।\n"
+                    "2. फ़ोन पर **##002#** डायल करें ताकि कॉल-फ़ॉरवर्डिंग हट जाए।\n"
+                    "3. बैंक ऐप/हेल्पलाइन से UPI/कार्ड तुरंत फ़्रीज़ कराएँ।\n"
+                    "4. स्क्रीनशॉट, UPI ID, और **UTR नंबर** सुरक्षित रखें।\n"
+                    "5. अभी **1930** कॉल करें या `cybercrime.gov.in` पर रिपोर्ट दर्ज करें।\n"
+                    "ठग का नंबर/लिंक/UPI ID हो तो यहाँ भेजें — मैं ब्लॉक कर दूँगी!"
+                    if is_hi
+                    else "Act right away within this Golden Hour:\n"
+                    "1. Hang up immediately and uninstall any screen-share app (e.g., AnyDesk).\n"
+                    "2. Dial **##002#** to clear hidden call forwarding.\n"
+                    "3. Freeze UPI / card / NetBanking via your bank's official app or helpline.\n"
+                    "4. Save chat screenshots, UPI ID/QR, and your transaction **UTR number**.\n"
+                    "5. Call **1930** immediately and file on `cybercrime.gov.in`.\n"
+                    "Share their **link, phone number, or UPI ID** here if you want me to quarantine it too."
+                )
+                return result(
+                    msg, tone="alert",
+                    suggested_replies=(["1930 के लिए केस दर्ज करें", "नंबर ब्लॉक करना है"] if is_hi else ["File latest case to 1930", "Block a scammer number"]),
+                    next_enquiry={"flow": "scam_enquiry", "step": "awaiting_artifact", "category": "golden_hour", "slots": slots},
+                )
+
+            if re.search(r"\b(clicked|shared otp|gave otp|entered pin|installed|anydesk|downloaded|apk|ओटीपी दिया|लिंक खोला|इंस्टॉल किया)\b", low) and not _extract_artifact(raw)["url"] and not _extract_artifact(raw)["apk"]:
+                actions.append({"type": "navigate", "mode": "raksha"})
+                msg = (
+                    "तुरंत ये कदम उठाएँ:\n"
+                    "1. कुछ मिनटों के लिए **Airplane Mode** चालू करें।\n"
+                    "2. कोई भी नया `.apk` या AnyDesk/TeamViewer डिलीट करें।\n"
+                    "3. **##002#** डायल करें।\n"
+                    "4. किसी **दूसरे सुरक्षित फ़ोन** से बैंक पासवर्ड व UPI PIN बदलें और बैंक को कॉल करें।\nक्या कोई पैसा कटा है?"
+                    if is_hi
+                    else "Follow these containment steps immediately:\n"
+                    "1. Toggle **Airplane Mode ON** briefly to cut remote access.\n"
+                    "2. Uninstall any unfamiliar `.apk` or remote app (AnyDesk / TeamViewer / RustDesk).\n"
+                    "3. Dial **##002#** to erase call-forwarding hijacks.\n"
+                    "4. From a **different safe phone**, change bank/email passwords, alert your bank, and keep **1930** ready.\nHas any money been debited yet?"
+                )
+                return result(
+                    msg, tone="alert",
+                    suggested_replies=(["हाँ, पैसे कट गए", "नहीं, पैसे सुरक्षित हैं"] if is_hi else ["Yes, money was debited", "No, money is still safe"]),
+                    next_enquiry={"flow": "scam_enquiry", "step": "awaiting_impact", "category": "containment", "slots": slots},
+                )
+
+            if step == "awaiting_impact" and re.search(r"\b(block|quarantine|ब्लॉक|क्वारंटाइन)\b", low):
+                target = slots.get("primary_target", "")
+                if target:
+                    item = db.add_blocklist_item(slots.get("target_type", "Domain / URL"), target, reason="Quarantined via Raksha Mitra", added_by="Raksha Mitra")
+                    db.log_audit("ASSISTANT_SHIELD", "ADD_BLOCKLIST_ITEM", item["normalized_value"][:40], client_ip, "BLOCKED")
+                    refresh_needed = True
+                    executed.append(f"Quarantined {item['indicator_value']}")
+                    return result(
+                        f"'{item['indicator_value']}' को ब्लॉकलिस्ट में जोड़ दिया गया है। अब भविष्य में यह हमेशा Scam दिखेगा।"
+                        if is_hi
+                        else f"Quarantined **'{item['indicator_value']}'** to your Personal Blocklist. Future checks matching it will flag immediately.",
+                        tone="reassuring",
+                    )
+                return result("Paste the exact phone number, link, UPI ID, or `.apk` name you'd like blocked.", tone="curious", next_enquiry=pending)
+
+            if step == "awaiting_impact" and re.search(r"\b(no|nope|nothing|haven't|didn't|safe|untouched|नहीं|कुछ नहीं|सुरक्षित)\b", low):
+                return result(
+                    "बहुत बढ़िया! जांच कर लेने से आप सुरक्षित रहीं। संदेश डिलीट कर दें और भेजने वाले को ब्लॉक कर दें।"
+                    if is_hi
+                    else "Checking first before acting was the smart move! Delete the message and block the sender. Anything else I can look into?",
+                    tone="reassuring",
+                    suggested_replies=(["एक और मैसेज जांचें", "गाइड टूर शुरू करें"] if is_hi else ["Check another message", "Start guided tour"]),
+                )
+
+            if step == "awaiting_artifact" and re.search(r"\b(phone call|only a call|just called|no link|no message|सिर्फ़ फ़ोन कॉल|लिंक नहीं)\b", low):
+                msg = (
+                    "कोई बात नहीं — बस ये 3 बातें बता दें:\n1. **नंबर** क्या था?\n2. उन्होंने कौन बनकर बात की (पुलिस/बैंक/बिजली/रिश्तेदार)?\n3. क्या **वीडियो कॉल**, **गोपनीयता**, या **`*401*`** डायल करने को कहा?"
+                    if is_hi
+                    else "No problem! Share these 3 quick details:\n1. What was the **caller number**?\n2. Who did they claim to be (Police/CBI, Bank, Utility, Courier, or relative)?\n3. Did they demand **secrecy**, a **video call**, or dialing **`*401*`**?"
+                )
+                return result(
+                    msg, tone="curious",
+                    suggested_replies=(["पुलिस बनकर वीडियो कॉल की", "परिवार को बताने से मना किया"] if is_hi else ["Pretended to be Police/CBI", "Asked to keep it secret", "Asked to dial *401*"]),
+                    next_enquiry={"flow": "scam_enquiry", "step": "awaiting_artifact", "category": "call_script", "slots": slots},
+                )
+
+            if _has_scannable_payload(raw, raw) or len(raw) >= 18:
+                res, ex_list, summary, meta = _run_artifact_inspection(db, raw, client_ip, is_hi)
+                executed.extend(ex_list)
+                refresh_needed = True
+                actions.append({"type": "navigate", "mode": "raksha"})
+                reply_txt, chips, next_st = _ask_scam_impact_followup(summary, res["verdict"], meta, is_hi)
+                return result(reply_txt, data=res, tone="alert" if res["verdict"] == "Scam" else "curious", suggested_replies=chips, next_enquiry=next_st)
+
+            return result(
+                "कृपया पूरा **लिंक, SMS टेक्स्ट, UPI ID, या फ़ोन नंबर** भेजें ताकि मैं जांच कर सकूँ।"
+                if is_hi
+                else "Please paste the actual **link, SMS/WhatsApp text, UPI ID, caller number, or `.apk` name** so I can inspect it.",
+                tone="curious",
+                suggested_replies=(["सिर्फ़ फ़ोन कॉल आया था", "रद्द करें"] if is_hi else ["It was a phone call (no link)", "Cancel check"]),
+                next_enquiry=pending,
+            )
+
+        if not breaks_out and flow == "hospital_enquiry":
+            spec = "Obstetrics" if any(w in low for w in ("maternal", "pregnant", "obstetric", "delivery", "गर्भ")) else (
+                "Orthopedics" if any(w in low for w in ("ortho", "trauma", "fracture", "accident", "चोट")) else "Cardiology"
+            )
+            bg_m = re.search(r"\b(AB[+-]|A[+-]|B[+-]|O[+-])\b", raw, re.I)
+            bg = bg_m.group(1).upper() if bg_m else bundle["profile"]["blood_group"]
+            ranked = recommend_hospital(bundle["hospital_beds"], specialty=spec, blood_group=bg, is_maternal=(spec == "Obstetrics"))
+            best = ranked[0]
+            actions.append({"type": "navigate", "mode": "referral"})
+            executed.append(f"Matched hospital ({spec}, {bg})")
+            return result(
+                f"Best ready hospital for **{spec}** (Blood **{bg}**): **{best['hospital_name']}** — ETA {best['eta_minutes']} min, Ambulance {best['ambulance_unit']}. Readiness: {', '.join(best['reasons'])}.",
+                data={"recommendations": ranked}, tone="warm",
+                suggested_replies=[f"Reserve ICU bed at {best['hospital_name'].split()[0]}"],
+            )
+
+        if not breaks_out and flow == "vitals_enquiry":
+            bp_m = re.search(r"\b(\d{2,3})\s*/\s*(\d{2,3})\b", raw)
+            spo2_m = re.search(r"\bspo2\s*[:=]?\s*(\d{2,3})\b", low)
+            sugar_m = re.search(r"\bsugar\s*[:=]?\s*(\d{2,3})\b", low)
+            if not (bp_m or spo2_m or sugar_m):
+                return result("Share your readings like **BP 140/88 SpO2 96 sugar 130** so I can check your risk zone.", tone="curious", next_enquiry=pending)
+            sys_v = int(bp_m.group(1)) if bp_m else 128
+            dia_v = int(bp_m.group(2)) if bp_m else 82
+            spo2_v = int(spo2_m.group(1)) if spo2_m else 97
+            sugar_v = int(sugar_m.group(1)) if sugar_m else 122
+            zone = evaluate_recovery_vital(sys_v, dia_v, spo2_v, sugar_v, raw)
+            vid = db.add_recovery_vital({"systolic": sys_v, "diastolic": dia_v, "spo2": spo2_v, "sugar": sugar_v, "escalation_zone": zone, "symptom_note": "Logged via Raksha Mitra"})
+            db.log_audit("ASSISTANT_RECOVERY", f"LOG_VITALS_{zone}", f"vital_{vid}", client_ip, "OK")
+            refresh_needed = True
+            actions.append({"type": "navigate", "mode": "recovery"})
+            executed.append(f"Logged vitals ({zone})")
+            return result(f"Logged **BP {sys_v}/{dia_v}**, **SpO2 {spo2_v}%**, **Sugar {sugar_v}** → Zone: **{zone}**.", tone="alert" if zone == "RED" else "reassuring")
+
+    # 4. Direct Scam Actions & Scam Enquiry Entry
     if not is_question and re.search(r"\b(block|quarantine)\b\s+([^\s,;]+)", low):
-        m_blk = re.search(r"\b(?:block|quarantine)\b\s+(?:the\s+)?(?:number|domain|url|upi|apk|sender)?\s*([^\s,;]+)", raw, re.I)
+        m_blk = re.search(r"\b(?:block|quarantine)\b\s+(?:number|domain|url|upi|apk|sender)?\s*([^\s,;]+)", raw, re.I)
         target = m_blk.group(1).strip() if m_blk else ""
-        if target and target.lower() not in ("list", "blocklist", "threat", "scammer", "caller", "sender", "it", "this", "that"):
+        if target and target.lower() not in ("list", "blocklist", "threat", "scammer", "this", "number", "a"):
             itype = "UPI ID" if "@" in target else ("APK / File" if target.lower().endswith(".apk") else ("Domain / URL" if "." in target and not target.lstrip("+").replace("-", "").isdigit() else "Phone Number"))
-            item = db.add_blocklist_item(itype, target, reason="Blocked via Raksha Mitra assistant", added_by="Raksha Mitra")
+            item = db.add_blocklist_item(itype, target, reason="Blocked via Raksha Mitra", added_by="Raksha Mitra")
             db.log_audit("ASSISTANT_SHIELD", "ADD_BLOCKLIST_ITEM", item["normalized_value"][:40], client_ip, "BLOCKED")
             refresh_needed = True
             actions.append({"type": "navigate", "mode": "raksha"})
-            executed.append(f"Quarantined {item['indicator_value']} to Blocklist")
-            return result(
-                f"Quarantined '{item['indicator_value']}' ({itype}) to your Personal Blocklist. Any future check matching it will automatically score 100/100 Scam.",
-                item,
-            )
+            executed.append(f"Quarantined {item['indicator_value']}")
+            return result(f"Quarantined **'{item['indicator_value']}'** ({itype}) to your Personal Blocklist.", data=item, tone="reassuring")
 
-    if not is_question and ("upi://" in low or (re.search(r"\b(audit|check|inspect)\b.*\bupi\b", low) and re.search(r"@", raw))):
-        reply_txt, data, ref_flag, pending, sugs = _run_scam_inspection(db, raw, low, client_ip, actions, executed)
-        refresh_needed = ref_flag
-        return result(reply_txt, data, pending_enquiry=pending, suggestions=sugs)
+    scam_topic_match = bool(re.search(
+        r"\b(scam|fraud|phish|fake|suspicious|check sms|check link|check message|verify link|digital arrest|kyc|anydesk|teamviewer|e-?challan|challan|electricity|bijli|lottery|cashback|telegram|courier|parcel|voice clone|deepfake|401|21\*|apk|upi)\b|स्कैम|धोखा|ठगी|फर्जी|संदिग्ध",
+        low,
+    ))
+    arts = _extract_artifact(raw)
+    has_direct_artifact = any(arts.values())
+    stripped_payload = re.sub(
+        r"^(?:check|scan|classify|verify|audit|inspect|screen)\s+(?:if\s+)?(?:this\s+)?(?:message|sms|link|url|text|upi|caller|number|apk|scam)?\s*(?:is\s+a\s+scam)?\s*[:\-]?\s*",
+        "", raw, flags=re.I,
+    ).strip()
 
-    if not is_question and (
-        re.search(r"https?://[^\s]+|www\.[^\s]+", raw, re.I)
-        or (re.search(r"\b(check|scan|classify|verify)\b.*\b(scam|sms|message|link|url|whatsapp|text)\b", low) and _has_verifiable_scam_material(raw))
-    ):
-        reply_txt, data, ref_flag, pending, sugs = _run_scam_inspection(db, raw, low, client_ip, actions, executed)
-        refresh_needed = ref_flag
-        return result(reply_txt, data, pending_enquiry=pending, suggestions=sugs)
+    if (scam_topic_match and not re.match(r"^(?:what is|explain|define|how does)\b", low)) or has_direct_artifact:
+        if has_direct_artifact or _has_scannable_payload(raw, stripped_payload):
+            scan_target = stripped_payload if (stripped_payload and (has_direct_artifact or len(stripped_payload) >= 24)) else raw
+            res, ex_list, summary, meta = _run_artifact_inspection(db, scan_target, client_ip, is_hi)
+            executed.extend(ex_list)
+            refresh_needed = True
+            actions.append({"type": "navigate", "mode": "raksha"})
+            reply_txt, chips, next_st = _ask_scam_impact_followup(summary, res["verdict"], meta, is_hi)
+            return result(reply_txt, data=res, tone="alert" if res["verdict"] == "Scam" else "curious", suggested_replies=chips, next_enquiry=next_st)
+        cat, en_hint, hi_hint = _detect_scam_category(low)
+        msg, chips, st = _ask_scam_material_prompt(cat, en_hint, hi_hint, is_hi)
+        return result(msg, tone="alert" if cat != "general" else "curious", suggested_replies=chips, next_enquiry=st)
 
-    if not is_question and (
-        re.search(r"(\*401\*|\*\*21\*|\.[a-z]{2,4}\.apk\b|\b[A-Za-z0-9_.\-]+\.apk\b)", low)
-        or (re.search(r"\b(check|screen|scan)\b.*\b(caller|number|apk|exe|ussd|header)\b", low) and _has_verifiable_scam_material(raw))
-    ):
-        reply_txt, data, ref_flag, pending, sugs = _run_scam_inspection(db, raw, low, client_ip, actions, executed)
-        refresh_needed = ref_flag
-        return result(reply_txt, data, pending_enquiry=pending, suggestions=sugs)
-
+    # 5. Hospital, Referral, Monitor, Recovery & Security Actions
     if not is_question and re.search(r"\b(file|report|mark)\b.*\b1930\b", low):
         unfiled = [s for s in bundle["scam_scans"] if s["verdict"] != "Likely Safe" and not s["reported_1930"]]
         if not unfiled:
-            return result("All flagged scam cases are already reported to 1930.")
+            return result("All flagged scam cases are already reported to 1930.", tone="reassuring")
         ack_m = re.search(r"\b(ACK[-\w]+)\b", raw, re.I)
         utr_m = re.search(r"\b(\d{10,16})\b", raw)
         db.mark_scam_reported(unfiled[0]["id"], ack_number=ack_m.group(1) if ack_m else "", utr=utr_m.group(1) if utr_m else "")
         db.log_audit("ASSISTANT_SCAM", "FILE_1930_REPORT", unfiled[0]["case_id"], client_ip, "OK")
         refresh_needed = True
         actions.append({"type": "navigate", "mode": "raksha"})
-        executed.append(f"Marked {unfiled[0]['case_id']} as Reported to 1930")
-        return result(f"Saved 1930 filing status for Case {unfiled[0]['case_id']}.")
+        executed.append(f"Filed {unfiled[0]['case_id']} to 1930")
+        return result(f"Saved the 1930 filing status for Case `{unfiled[0]['case_id']}`.", tone="reassuring")
 
-    # 4. Hospital Referral, Bed Lock & Live Monitor Actions
-    if not is_question and re.search(r"\b(recommend|find|best|nearest)\b.*\bhospital\b", low):
-        has_spec = any(w in low for w in ("cardio", "heart", "maternal", "pregnant", "obstetric", "ob", "ortho", "trauma", "fracture"))
-        spec = "Obstetrics" if any(w in low for w in ("maternal", "pregnant", "obstetric", "ob")) else ("Orthopedics" if any(w in low for w in ("ortho", "trauma", "fracture")) else "Cardiology")
+    if re.search(r"\b(recommend|find|best|nearest|need)\b.*\bhospital\b|अस्पताल", low):
+        has_spec = any(w in low for w in ("cardio", "heart", "maternal", "pregnant", "obstetric", "ortho", "trauma", "fracture", "गर्भ", "हार्ट", "हड्डी"))
+        if not has_spec and not re.search(r"\b(AB[+-]|A[+-]|B[+-]|O[+-])\b", raw, re.I):
+            return result(
+                "कृपया बताएँ: समस्या क्या है (हार्ट, चोट/ट्रॉमा, गर्भावस्था) और मरीज़ का ब्लड ग्रुप क्या है?"
+                if is_hi
+                else "Just two quick details so I can rank the best-ready hospital:\n1. What care is needed (Cardiology, Trauma/Ortho, Maternal/EmOC, or General)?\n2. What is the patient's blood group?",
+                tone="curious",
+                suggested_replies=(["हार्ट / कार्डियोलॉजी", "एक्सीडेंट / ट्रॉमा", "गर्भावस्था / मैटरनिटी"] if is_hi else ["Cardiology / Heart", "Accident / Trauma", "Maternal / Pregnancy"]),
+                next_enquiry={"flow": "hospital_enquiry", "step": "awaiting_details", "slots": {}},
+            )
+        spec = "Obstetrics" if any(w in low for w in ("maternal", "pregnant", "obstetric", "गर्भ")) else ("Orthopedics" if any(w in low for w in ("ortho", "trauma", "fracture", "चोट")) else "Cardiology")
         bg_m = re.search(r"\b(AB[+-]|A[+-]|B[+-]|O[+-])\b", raw, re.I)
         bg = bg_m.group(1).upper() if bg_m else bundle["profile"]["blood_group"]
-        is_mat = spec == "Obstetrics" or "maternal" in low
-        ranked = recommend_hospital(bundle["hospital_beds"], specialty=spec, blood_group=bg, is_maternal=is_mat)
+        ranked = recommend_hospital(bundle["hospital_beds"], specialty=spec, blood_group=bg, is_maternal=(spec == "Obstetrics"))
         best = ranked[0]
         actions.append({"type": "navigate", "mode": "referral"})
-        executed.append(f"Ranked {len(ranked)} hospitals for {spec} ({bg})")
-        followup = (
-            "Would you like me to lock an ICU, Oxygen, or Maternity bed (30-min hold) and dispatch a 108 ambulance?"
-            if has_spec
-            else "Which care department do you need — Cardiology, Trauma/Orthopedics, or Maternity/EmOC — and should I lock a 30-minute bed?"
-        )
+        executed.append(f"Ranked hospitals for {spec} ({bg})")
         return result(
-            f"Best Hospital Match for {spec} (Blood {bg}{', Maternal EmOC' if is_mat else ''}): {best['hospital_name']} — ETA {best['eta_minutes']} min, Ambulance {best['ambulance_unit']}, Readiness: {', '.join(best['reasons'])}.\n\n{followup}",
-            {"recommendations": ranked},
-            pending_enquiry={"type": "awaiting_hospital_preference"},
-            suggestions=[
-                {"label": "Lock ICU Bed Now", "prompt": f"Lock ICU bed at {best['hospital_name']}"},
-                {"label": "Show Maternity Hospitals", "prompt": "Find best hospital for Maternity care"},
-                {"label": "Show Trauma / Ortho", "prompt": "Find best hospital for Orthopedics trauma"},
-            ],
+            f"Best match for **{spec}** (Blood **{bg}**): **{best['hospital_name']}** — ETA {best['eta_minutes']} min, Ambulance {best['ambulance_unit']}. Readiness: {', '.join(best['reasons'])}.",
+            data={"recommendations": ranked}, tone="warm",
+            suggested_replies=[f"Reserve ICU bed at {best['hospital_name'].split()[0]}"],
         )
 
     if not is_question and re.search(r"\b(reserve|lock)\b.*\bbed\b", low):
         ref_m = re.search(r"\b(RCL-\d{4})\b", raw, re.I)
         code = ref_m.group(1).upper() if ref_m else (bundle["referrals"][0]["referral_code"] if bundle["referrals"] else "")
         if not code:
-            return result("No referral code found to lock a bed for. Create a referral first.")
-        hosp_name = bundle["hospital_beds"][0]["hospital_name"]
-        for h in bundle["hospital_beds"]:
-            if h["hospital_name"].lower().split()[0] in low:
-                hosp_name = h["hospital_name"]
-                break
+            return result("No referral code found yet. Create a referral first.", tone="curious")
+        hosp_name = next((h["hospital_name"] for h in bundle["hospital_beds"] if h["hospital_name"].lower().split()[0] in low), bundle["hospital_beds"][0]["hospital_name"])
         bed_type = "Maternity / NICU Bed" if "matern" in low else ("Oxygen / HDU Bed" if "oxygen" in low or "hdu" in low else ("Trauma / Ortho Bed" if "trauma" in low else "ICU / CCU Bed"))
         lock = db.reserve_bed_and_ambulance(code, hosp_name, bed_type)
         if lock is None:
-            return result(f"No {bed_type} currently available at {hosp_name}. Ask me to 'find best hospital' for alternatives.")
+            return result(f"No {bed_type} currently open at {hosp_name}.", tone="alert")
         db.log_audit("ASSISTANT_108", "LOCK_BED_AND_AMBULANCE", f"{code}@{hosp_name}", client_ip, "LOCKED")
         refresh_needed = True
         actions.append({"type": "navigate", "mode": "referral"})
-        executed.append(f"Locked {bed_type} at {hosp_name} for {code}")
-        return result(f"Locked {bed_type} for {code} at {hosp_name} (30-min hold) and dispatched 108 unit {lock['ambulance_unit']} (ETA {lock['eta_minutes']}m).", lock)
+        executed.append(f"Locked {bed_type} at {hosp_name}")
+        return result(f"Locked **{bed_type}** for `{code}` at **{hosp_name}** (30-min hold) and dispatched 108 unit **{lock['ambulance_unit']}** (ETA {lock['eta_minutes']}m).", data=lock, tone="reassuring")
 
     if re.search(r"\b(RCL-\d{4})\b", raw, re.I):
         code = re.search(r"\b(RCL-\d{4})\b", raw, re.I).group(1).upper()
         ref = db.get_referral_by_code(code)
         if ref:
             actions.append({"type": "navigate", "mode": "referral"})
-            executed.append(f"Looked up referral {code}")
-            return result(
-                f"Referral {code}: {ref['patient_name']} ({ref['patient_age']}y, {ref['blood_group']}) — {ref['urgency']} (MEWS {ref['mews_score']}). "
-                f"Status: {ref['status']} | {ref['from_clinic']} → {ref['to_hospital']} | Given: {', '.join(ref['given_treatments']) or 'None'}.",
-                ref,
-            )
+            executed.append(f"Loaded referral {code}")
+            return result(f"Referral **`{code}`**: {ref['patient_name']} ({ref['patient_age']}y, {ref['blood_group']}) — {ref['urgency']} (MEWS {ref['mews_score']}). Status: **{ref['status']}** | {ref['from_clinic']} → {ref['to_hospital']}.", data=ref, tone="warm")
 
     if "|" in raw and raw.upper().startswith("RCL-"):
         decoded = decode_sms_token(raw)
         actions.append({"type": "navigate", "mode": "referral"})
-        executed.append(f"Decoded offline SMS token {decoded['referral_code']}")
-        return result(f"Decoded 2G SMS Handoff {decoded['referral_code']}: {decoded['patient_summary']} ({decoded['blood_group']}), Urgency {decoded['urgency']}, BP {decoded['bp']}, SpO2 {decoded['spo2']}%.", decoded)
+        executed.append(f"Decoded SMS token {decoded['referral_code']}")
+        return result(f"Decoded 2G SMS Handoff `{decoded['referral_code']}`: {decoded['patient_summary']} ({decoded['blood_group']}), BP {decoded['bp']}, SpO2 {decoded['spo2']}%.", data=decoded, tone="warm")
 
     if not is_question and re.search(r"\b(send|push)\b.*\b(heartbeat|ping|location ping)\b", low):
-        actions.append({"type": "send_ping"})
-        actions.append({"type": "navigate", "mode": "monitor"})
-        executed.append("Triggered live mobile telemetry heartbeat")
-        return result("Sending live device battery, network, and GPS heartbeat to Live Monitor now.")
+        actions.extend([{"type": "send_ping"}, {"type": "navigate", "mode": "monitor"}])
+        executed.append("Triggered live telemetry ping")
+        return result("Sending live battery, network, and GPS heartbeat now.", tone="warm")
 
-    # 5. Home Recovery: Log Vitals (Ask if numbers are missing!), Dose, Discharge Parse
     if not is_question and re.search(r"\b(log|record|save)\b.*\b(vitals|bp|blood pressure|spo2|sugar)\b", low):
-        if not re.search(r"\d{2,3}", raw):
-            return result(
-                "Of course — I can log your recovery vitals right away! Could you please tell me:\n"
-                "1. Your Blood Pressure (for example, `132/82`)\n"
-                "2. Your oxygen SpO2 % (like `97`)\n"
-                "3. Your blood sugar (like `120`)?",
-                pending_enquiry={"type": "awaiting_vitals_numbers"},
-                suggestions=[{"label": "Sample: BP 130/82 SpO2 97 sugar 118", "prompt": "BP 130/82 SpO2 97 sugar 118"}],
-                input_placeholder="Type numbers e.g. BP 132/82 SpO2 97 sugar 120...",
-            )
         bp_m = re.search(r"\b(\d{2,3})\s*/\s*(\d{2,3})\b", raw)
         spo2_m = re.search(r"\bspo2\s*[:=]?\s*(\d{2,3})\b", low)
         sugar_m = re.search(r"\bsugar\s*[:=]?\s*(\d{2,3})\b", low)
+        if not (bp_m or spo2_m or sugar_m):
+            return result("Share readings like `BP 134/82 SpO2 97 sugar 120` and I'll log and classify them.", tone="curious", next_enquiry={"flow": "vitals_enquiry", "step": "awaiting_readings", "slots": {}})
         sys_v = int(bp_m.group(1)) if bp_m else 128
         dia_v = int(bp_m.group(2)) if bp_m else 82
         spo2_v = int(spo2_m.group(1)) if spo2_m else 97
         sugar_v = int(sugar_m.group(1)) if sugar_m else 122
         zone = evaluate_recovery_vital(sys_v, dia_v, spo2_v, sugar_v, raw)
-        vid = db.add_recovery_vital(
-            {"systolic": sys_v, "diastolic": dia_v, "spo2": spo2_v, "sugar": sugar_v, "escalation_zone": zone, "symptom_note": "Logged via Raksha Mitra"}
-        )
+        vid = db.add_recovery_vital({"systolic": sys_v, "diastolic": dia_v, "spo2": spo2_v, "sugar": sugar_v, "escalation_zone": zone, "symptom_note": "Logged via Raksha Mitra"})
         db.log_audit("ASSISTANT_RECOVERY", f"LOG_VITALS_{zone}", f"vital_{vid}", client_ip, "OK")
         refresh_needed = True
         actions.append({"type": "navigate", "mode": "recovery"})
-        executed.append(f"Logged vitals BP {sys_v}/{dia_v} SpO2 {spo2_v}% ({zone} Zone)")
-        extra_q = (
-            " This reading is in the RED alert zone — are you feeling dizzy, short of breath, or having chest discomfort? Let me know if you want Emergency 108 help."
-            if zone == "RED"
-            else " Everything looks stable. Would you also like me to mark your morning medicine dose as taken?"
-        )
-        return result(
-            f"Saved recovery vitals: BP {sys_v}/{dia_v} mmHg, SpO2 {spo2_v}%, Sugar {sugar_v} mg/dL → Escalation Zone: {zone}.{extra_q}"
-        )
+        executed.append(f"Logged vitals ({zone})")
+        return result(f"Saved **BP {sys_v}/{dia_v}**, **SpO2 {spo2_v}%**, **Sugar {sugar_v} mg/dL** → Zone: **{zone}**.", tone="alert" if zone == "RED" else "reassuring")
 
     if not is_question and re.search(r"\b(log|mark)\b.*\b(taken|missed)\b", low):
         plan = bundle["recovery_plans"][0] if bundle["recovery_plans"] else None
         if not plan:
-            return result("No active recovery plan exists yet.")
-        med_name = plan["medications"][0]["name"]
-        for m in plan["medications"]:
-            if m["name"].split()[0].lower() in low:
-                med_name = m["name"]
-                break
+            return result("No active recovery plan yet.", tone="warm")
+        med_name = next((m["name"] for m in plan["medications"] if m["name"].split()[0].lower() in low), plan["medications"][0]["name"])
         status_val = "missed" if "missed" in low else "taken"
         lid = db.log_recovery_dose(plan["id"], med_name, status_val, "Raksha Mitra (Tier 3)", 3, reason="")
         db.log_audit("ASSISTANT_RECOVERY", "LOG_RECOVERY_DOSE", med_name, client_ip, "OK")
         refresh_needed = True
         actions.append({"type": "navigate", "mode": "recovery"})
-        executed.append(f"Logged {med_name} as {status_val}")
-        return result(f"Logged {med_name} as {status_val.upper()} on your recovery tracker.", {"id": lid})
+        executed.append(f"Logged {med_name} ({status_val})")
+        return result(f"Logged **{med_name}** as **{status_val.upper()}**.", data={"id": lid}, tone="reassuring")
 
     if not is_question and re.search(r"\bparse discharge\b", low):
         txt = re.sub(r"^.*?parse discharge\s*[:\-]?\s*", "", raw, flags=re.I).strip() or "Diagnosis: Recovery\nNEW: Tab Clopidogrel 75mg OD morning"
         draft = parse_discharge_summary(txt, bundle["profile"]["full_name"])
         actions.append({"type": "navigate", "mode": "recovery"})
-        executed.append(f"Parsed {len(draft['medications'])} medication(s) from discharge note")
-        return result(f"Parsed discharge summary for {draft['diagnosis']} ({len(draft['medications'])} reconciled medications, {len(draft['red_flags'])} red flags).", draft)
+        executed.append(f"Parsed {len(draft['medications'])} medication(s)")
+        return result(f"Parsed discharge summary for **{draft['diagnosis']}** ({len(draft['medications'])} medication(s), {len(draft['red_flags'])} red flag(s)).", data=draft, tone="warm")
 
-    # 6. Security Audit, Private Space, Reset, Navigation
     if not is_question and re.search(r"\b(verify|check)\b.*\b(audit|chain|hash|tamper)\b", low):
         chain = db.verify_audit_chain()
         db.log_audit("ASSISTANT_SEC", "VERIFY_AUDIT_CHAIN", "audit_logs", client_ip, "VALID" if chain["valid"] else "TAMPERED")
         refresh_needed = True
         actions.append({"type": "navigate", "mode": "security"})
-        executed.append(f"Verified SHA-256 Audit Chain ({chain['checked_entries']} entries)")
-        return result(
-            f"SHA-256 Audit Chain Integrity: {'TAMPER-FREE VERIFIED' if chain['valid'] else 'ALERT — TAMPER DETECTED'} ({chain['checked_entries']} entries, Head: {str(chain.get('head_hash', ''))[:20]}...).",
-            chain,
-        )
+        executed.append(f"Verified Audit Chain ({chain['checked_entries']} entries)")
+        return result(f"SHA-256 Audit Chain Integrity: **{'TAMPER-FREE VERIFIED' if chain['valid'] else 'ALERT'}** ({chain['checked_entries']} entries).", data=chain, tone="reassuring" if chain["valid"] else "alert")
 
     if not is_question and re.search(r"\bcreate\b.*\b(private space|family space|workspace)\b", low):
         name_m = re.search(r"\bfor\s+([A-Za-z ]{2,40})", raw, re.I)
@@ -995,247 +1360,76 @@ def handle_assistant_chat(
             ws_db.update_profile({"full_name": elder_name})
         ws_db.log_audit("ASSISTANT_ADMIN", "CREATE_PRIVATE_SPACE", code, client_ip, "OK")
         actions.append({"type": "switch_space", "space_id": code})
-        executed.append(f"Created & switched to Private Workspace {code}")
-        return result(f"Created isolated private workspace {code}{' for ' + elder_name if elder_name else ''} and switched to it!", {"workspace_id": code})
+        executed.append(f"Created workspace {code}")
+        return result(f"Created isolated workspace **`{code}`**{' for ' + elder_name if elder_name else ''}!", data={"workspace_id": code}, tone="reassuring")
 
     if not is_question and re.search(r"\breset demo\b", low):
         db.reset_demo_data()
-        _set_pending_enquiry(db.workspace_id, None)
         refresh_needed = True
-        executed.append("Reset demo workspace data")
-        return result("Workspace demo data has been reset cleanly.")
+        executed.append("Reset demo data")
+        return result("Workspace demo data reset cleanly.", tone="warm")
 
-    nav_map = [
-        ("raksha", r"\b(open|go to|show|navigate)\b.*\b(raksha|scam|sos|first aid|blocklist|golden.?hour)\b"),
+    for mode, pat in (
+        ("raksha", r"\b(open|go to|show|navigate)\b.*\b(raksha|sos|first aid|blocklist)\b"),
         ("monitor", r"\b(open|go to|show|navigate)\b.*\b(monitor|telemetry|live)\b"),
-        ("referral", r"\b(open|go to|show|navigate)\b.*\b(referral|hospital|beds|sbar|clinic|108)\b"),
+        ("referral", r"\b(open|go to|show|navigate)\b.*\b(referral|beds|sbar|clinic|108)\b"),
         ("recovery", r"\b(open|go to|show|navigate)\b.*\b(recovery|meds|medication|discharge|tiers)\b"),
         ("emergency", r"\b(open|go to|show|navigate)\b.*\b(ice|fhir|medical id|emergency id)\b"),
         ("security", r"\b(open|go to|show|navigate)\b.*\b(security|waf|audit|vault|firewall)\b"),
         ("home", r"\b(open|go to|show|navigate)\b.*\b(home|dashboard|start)\b"),
-    ]
-    for mode, pat in nav_map:
+    ):
         if re.search(pat, low):
             actions.append({"type": "navigate", "mode": mode})
             executed.append(f"Opened {APP_FEATURE_GUIDE[mode]['title']}")
-            return result(
-                f"Opened {APP_FEATURE_GUIDE[mode]['title']}. {APP_FEATURE_GUIDE[mode]['summary']}\n\nWould you like me to guide you step-by-step on this screen?",
-                suggestions=[{"label": "Start Guided Tour Here", "prompt": f"Start guided tour on {mode}"}],
-            )
+            return result(f"Opened **{APP_FEATURE_GUIDE[mode]['title']}**.\n{APP_FEATURE_GUIDE[mode]['summary']}", tone="warm")
 
-    # 7. Active Multi-Turn Enquiry Resolution (Pasted scam material, impact follow-up, vitals, hospital)
-    pending = _get_pending_enquiry(db.workspace_id, ctx)
-    is_new_topic_switch = bool(
-        re.match(r"^(?:what\s+(?:is|are)|how\s+does|explain|tell\s+me\s+about|summarize|show|find\b.*\bhospital|log\b.*\bvitals|start\b.*\b(?:tour|guide)|what can you do|all features)\b", low)
-    ) and not _has_verifiable_scam_material(raw)
-
-    if pending and not re.search(r"^\s*(?:cancel|stop|never ?mind|skip|exit)\s*$", low):
-        ptype = pending.get("type")
-
-        if ptype == "awaiting_scam_material" and not is_new_topic_switch:
-            reply_txt, data, ref_flag, next_pending, sugs = _run_scam_inspection(
-                db, raw, low, client_ip, actions, executed, force_message_scan=False
-            )
-            refresh_needed = ref_flag
-            return result(reply_txt, data, pending_enquiry=next_pending, suggestions=sugs)
-
-        if ptype == "awaiting_scam_impact" and not is_new_topic_switch:
-            is_impact_reply = bool(
-                re.search(
-                    r"\b(yes|yeah|yep|no|nope|not yet|didn'?t|did not|haven'?t|have not|nothing|clicked|opened|tapped|installed|shared|gave|otp|pin|paid|debited|money|lost|sent|dialed|already)\b",
-                    low,
-                )
-            )
-            if is_impact_reply:
-                negative_impact = bool(re.search(r"^\s*no\b|\b(didn'?t|did not|haven'?t|have not|nothing|not yet|safe)\b", low)) and not bool(
-                    re.search(r"\b(yes|paid|debited|lost|shared otp|shared pin|clicked|installed|dialed)\b", low)
-                )
-                target_label = str(pending.get("target") or "").strip()
-                if negative_impact:
-                    sugs = [{"label": "Check another link / SMS", "prompt": "I want to check another suspicious message"}]
-                    if target_label and ("." in target_label or "@" in target_label or "+" in target_label):
-                        sugs.insert(0, {"label": "Block on Quarantine List", "prompt": f"Block {target_label.split()[0]}"})
-                    return result(
-                        "That is a big relief — because you did not tap the link, install anything, dial *401*, or share your PIN or OTP, your bank account and phone remain protected.\n\n"
-                        "Smart precautions now:\n"
-                        "• Delete the message or WhatsApp chat and block the sender on your phone.\n"
-                        "• Never install unknown .apk files or trust urgent threats.\n"
-                        "Would you like me to check another suspicious message or start our Senior Guided App Tour?",
-                        pending_enquiry=None,
-                        suggestions=sugs,
-                    )
-                urgent_steps = [
-                    "Stay calm — taking immediate Golden-Hour action right now makes all the difference:",
-                ]
-                if re.search(r"\b(401|dial|call forward)\b", low):
-                    urgent_steps.append("1. Dial ##002# immediately on your phone keypad to cancel any hidden call forwarding.")
-                if re.search(r"\b(install|apk|app|anydesk|screen)\b", low):
-                    urgent_steps.append("2. Turn on Airplane Mode / disconnect Wi-Fi now, uninstall the unknown app, and change banking passwords from another trusted family phone.")
-                urgent_steps.extend(
-                    [
-                        "3. Call your bank's official helpline immediately to freeze UPI / Debit Card / NetBanking.",
-                        "4. Call 1930 Cyber Fraud Helpline immediately with your transaction UTR reference number and exact amount, and file on cybercrime.gov.in.",
-                    ]
-                )
-                if pending.get("case_id"):
-                    urgent_steps.append(f"Your Evidence Case ID is {pending['case_id']} — tell me the ACK number once filed and I will record it for you.")
-                actions.append({"type": "navigate", "mode": "raksha"})
-                return result(
-                    "\n".join(urgent_steps) + "\n\nWould you like me to send a Silent SOS to your trusted family contact right now or mark your 1930 filing?",
-                    pending_enquiry=None,
-                    suggestions=[
-                        {"label": "Trigger Silent SOS", "prompt": "Send silent SOS right now"},
-                        {"label": "Mark Reported to 1930", "prompt": "Mark case reported to 1930"},
-                        {"label": "Open Scam & 1930 Kit", "prompt": "Open Raksha Scam & SOS"},
-                    ],
-                )
-
-        if ptype == "awaiting_vitals_numbers":
-            bp_m = re.search(r"\b(\d{2,3})\s*/\s*(\d{2,3})\b", raw)
-            if bp_m or re.search(r"\b(spo2|sugar)\b.*\d{2,3}", low):
-                spo2_m = re.search(r"\bspo2\s*[:=]?\s*(\d{2,3})\b", low)
-                sugar_m = re.search(r"\bsugar\s*[:=]?\s*(\d{2,3})\b", low)
-                sys_v = int(bp_m.group(1)) if bp_m else 128
-                dia_v = int(bp_m.group(2)) if bp_m else 82
-                spo2_v = int(spo2_m.group(1)) if spo2_m else 97
-                sugar_v = int(sugar_m.group(1)) if sugar_m else 122
-                zone = evaluate_recovery_vital(sys_v, dia_v, spo2_v, sugar_v, raw)
-                vid = db.add_recovery_vital(
-                    {"systolic": sys_v, "diastolic": dia_v, "spo2": spo2_v, "sugar": sugar_v, "escalation_zone": zone, "symptom_note": "Logged via Raksha Mitra"}
-                )
-                db.log_audit("ASSISTANT_RECOVERY", f"LOG_VITALS_{zone}", f"vital_{vid}", client_ip, "OK")
-                refresh_needed = True
-                actions.append({"type": "navigate", "mode": "recovery"})
-                executed.append(f"Logged vitals BP {sys_v}/{dia_v} SpO2 {spo2_v}% ({zone} Zone)")
-                return result(
-                    f"Thank you — I recorded your vitals: BP {sys_v}/{dia_v} mmHg, SpO2 {spo2_v}%, Sugar {sugar_v} mg/dL → Escalation Zone: {zone}.",
-                    pending_enquiry=None,
-                )
-
-    # 8. Intelligent Questioning when User asks about a Scam WITHOUT giving link / SMS / material yet!
-    is_concept_q = bool(
-        re.match(r"^(?:what\s+(?:is|are)|how\s+does|explain|tell\s+me\s+about|define)\b", low)
-        and not re.search(r"\b(check|scan|verify|inspect|got|received|someone sent|someone called|this link|this message)\b", low)
-    )
-    mentions_scam_topic = bool(
-        re.search(
-            r"\b(scam|fraud|phish(?:ing)?|suspicious|spam|fake\s+(?:call|sms|message|link|police|kyc|courier|parcel|lottery)|unknown\s+(?:call|link|number|message)|weird\s+(?:call|message|link)|cyber\s*crime|digital\s*arrest|impersonat|upi\s+trap|hacked)\b",
-            low,
-        )
-    )
-
-    if mentions_scam_topic and not is_concept_q and not _has_verifiable_scam_material(raw):
+    if re.match(r"^(?:hi|hello|hey|namaste|नमस्ते|हेलो)\b", low) and len(raw) < 28:
         return result(
-            "I am here to check that carefully for you right away! Before I give a verdict, could you please share whichever material you received?\n\n"
-            "1. **Suspicious Link / URL**: Please paste the web link here (do not tap or open it).\n"
-            "2. **Exact SMS or WhatsApp Text**: Paste the full message they sent you.\n"
-            "3. **Caller Number, UPI ID, or File Name**: Share the phone number, `upi://` or `@handle`, or filename (e.g. `.apk`).\n\n"
-            "Also tell me: did they ask for an **OTP / UPI PIN**, ask you to dial `*401*`, or tell you not to inform your family? Go ahead and paste it below!",
-            pending_enquiry={"type": "awaiting_scam_material"},
-            suggestions=[
-                {"label": "Paste Link (https://...)", "fill": "Check link: "},
-                {"label": "Paste SMS / WhatsApp", "fill": "Check message: "},
-                {"label": "Check UPI ID / QR", "fill": "Audit UPI "},
-                {"label": "Check Caller / .apk File", "fill": "Screen caller/file: "},
-            ],
-            input_placeholder="Paste the suspicious link, SMS, UPI ID, or caller number here...",
+            "नमस्ते! मैं रक्षा मित्र AI हूँ। आप मुझसे दुनिया के किसी भी विषय पर सवाल पूछ सकती हैं, संदिग्ध लिंक/मैसेज की जांच करवा सकती हैं, मौसम या करेंसी जान सकती हैं, या वॉइस-गाइडेड टूर शुरू कर सकती हैं।"
+            if is_hi
+            else "Hello! I'm **Raksha Mitra AI**. Ask me anything — from world knowledge, live weather, currency, and medicines to checking suspicious scams, finding hospitals, or starting a voice-guided app tour!",
+            tone="warm",
+            suggested_replies=(["संदिग्ध मैसेज जांचें", "गाइड टूर शुरू करें", "मेरा स्टेटस बताएँ"] if is_hi else ["Check a suspicious message", "Weather in Delhi today", "Start guided tour"]),
         )
 
-    # 9. Workspace Status & Complete Feature Directory
-    if re.search(r"\b(status|summary|overview|what is going on|my profile|brief me|everything)\b", low) and "feature" not in low:
+    if re.search(r"\b(my status|workspace status|summary|overview|brief me)\b", low) and "feature" not in low:
+        return result(_build_status_brief(db, bundle, is_hi=is_hi), tone="warm")
+
+    if re.search(r"\b(what can you do|all features|capabilities|how does this app work)\b", low):
+        sections = "\n".join(f"• **{v['title']}:** {v['summary']}" for v in APP_FEATURE_GUIDE.values())
         return result(
-            _build_status_brief(db, bundle)
-            + "\n\nWould you like me to explain any section in detail or start the Senior Guided Tour?"
+            "I'm **Raksha Mitra AI** — a web-grounded global assistant integrated directly inside RakshaCareLink. I answer general world questions, check live weather/currency/drug labels/math, run voice-guided tours, investigate scams step by step, and execute live app actions:\n\n" + sections,
+            tone="warm",
+            suggested_replies=["Start guided tour", "Check a suspicious message", "100 USD to INR"],
         )
 
-    if re.search(r"\b(what can you do|all features|help|capabilities|how does this app work|features)\b", low):
-        sections = "\n".join(f"• {v['title']}: {v['summary']}" for v in APP_FEATURE_GUIDE.values())
-        return result(
-            f"Hello! I am Raksha Mitra, your caring AI companion inside RakshaCareLink. I know every feature of the app, search verified internet knowledge, start guided tours for seniors, inspect suspicious links/scams, and perform actions directly:\n\n{sections}\n\nHow can I help you right now — would you like to check a suspicious link, start the Guided App Tour, or ask a health question?",
-            suggestions=[
-                {"label": "Start Senior Guided Tour", "prompt": "Start guided app tour"},
-                {"label": "Check a Suspicious Link", "prompt": "I got a suspicious message or link to check"},
-                {"label": "Summarize My Status", "prompt": "Summarize my full workspace status"},
-            ],
-        )
-
-    # 10. Medical / First-Aid Acute Symptom Triage with Caring Enquiry
-    symptom_hit = re.search(r"\b(chest pain|heart attack|stroke|slurred|shortness of breath|can'?t breathe|bleeding|dizzy|fainting|low sugar|hypoglycemia)\b", low)
-    if symptom_hit and not is_concept_q:
-        fa_matches = []
+    # 6. Universal World-Knowledge Engine (ANY question in the world!)
+    base_parts: list[str] = []
+    for title, summ in _match_app_knowledge(low):
+        base_parts.append(f"**[{title}]** {summ}")
+    for title, desc in _match_curated_domain(low):
+        base_parts.append(f"**[{title}]** {desc}")
+    if any(w in low for w in ("first aid", "heart attack", "stroke check", "low blood sugar", "severe bleeding")):
         for fa in OFFLINE_FIRST_AID:
             if any(tok in low for tok in fa["title"].lower().split() if len(tok) > 3):
-                fa_matches.append(f"[First-Aid: {fa['title']}] " + " ".join(fa["steps"]))
-        fa_blob = "\n\n".join(fa_matches) if fa_matches else (
-            "Please sit down comfortably right away and do not stay alone. Call 108 Ambulance or 112 immediately if symptoms are severe."
-        )
-        return result(
-            f"{fa_blob}\n\n"
-            "Quick Safety Check Questions:\n"
-            "1. Is someone with you right now, or are you alone?\n"
-            "2. Is there sweating, breathing trouble, or pain spreading to the arm, neck, or jaw?\n"
-            "If this feels urgent, tap Emergency SOS or ask me to find the nearest emergency hospital immediately.",
-            suggestions=[
-                {"label": "Find Emergency Hospital", "prompt": "Find best hospital for Cardiology"},
-                {"label": "Trigger 5s SOS", "prompt": "Trigger SOS"},
-                {"label": "Open ICE Medical Card", "prompt": "Open Emergency ICE card"},
-            ],
-        )
+                base_parts.append(f"**[First-Aid: {fa['title']}]** " + " ".join(fa["steps"]))
+                break
 
-    # 11. Combined App Feature Knowledge + Curated Domain Knowledge + Live Internet Knowledge
-    app_hits = _match_app_knowledge(low)
-    domain_hits = _match_curated_domain(low)
-    web_info = fetch_internet_knowledge(raw) if allow_web else {"found": False}
+    world_res = (
+        search_world_knowledge(raw, is_hi=is_hi)
+        if allow_web
+        else {"found": False, "snippets": [], "citations": [], "sources_used": [], "direct_calc": False}
+    )
 
-    parts: list[str] = []
-    if app_hits:
-        for title, summ in app_hits:
-            parts.append(f"[{title}] {summ}")
-    if domain_hits:
-        for title, desc in domain_hits:
-            parts.append(f"[{title}] {desc}")
-    if web_info.get("found"):
-        parts.append(f"[Internet Reference — {web_info['title']} via {web_info['source']}] {web_info['summary']}")
-        if web_info.get("url"):
-            citations.append({"title": f"{web_info['title']} ({web_info['source']})", "url": web_info["url"]})
-        executed.append(f"Searched live internet ({web_info['source']})")
+    reply_text, merged_cites, used_sources = _synthesize_world_answer(raw, history, base_parts, world_res, bundle, is_hi)
+    citations.extend(merged_cites)
+    sources_used.extend(used_sources)
+    if used_sources:
+        executed.append(f"Sources: {', '.join(used_sources[:2])}")
 
-    next_pending: dict[str, Any] | None = None
-    out_suggestions: list[dict[str, str]] = []
-    if mentions_scam_topic or any(w in low for w in ("1930", "chakshu", "digital arrest", "*401*", "apk", "upi", "cybercrime")):
-        parts.append(
-            "If someone sent you a suspicious link, SMS, UPI request, or phone call like this, paste it here right now and I will inspect it step by step for you."
-        )
-        next_pending = {"type": "awaiting_scam_material"}
-        out_suggestions = [
-            {"label": "Check a Link or SMS", "fill": "Check scam: "},
-            {"label": "Start Senior Tour", "prompt": "Start guided tour on scam shield"},
-        ]
-
-    if not parts:
-        if any(w in low for w in ("heart", "chest", "stroke", "bleed", "sugar", "hypo", "first aid")):
-            for fa in OFFLINE_FIRST_AID:
-                if any(tok in low for tok in fa["title"].lower().split()):
-                    parts.append(f"[First-Aid: {fa['title']}] " + " ".join(fa["steps"]))
-        if not parts:
-            parts.append(
-                "I'm here to help! To make sure I give you the right answer, are you trying to:\n"
-                "• Check a suspicious link, message, call, or UPI request?\n"
-                "• Get a step-by-step Senior Guided Tour of the app?\n"
-                "• Find a hospital, log BP/sugar vitals, or ask a medical/safety question?\n"
-                "Feel free to ask in plain words or paste what you want me to check."
-            )
-            out_suggestions = [
-                {"label": "Check a Suspicious Link", "prompt": "I got a suspicious message or link to check"},
-                {"label": "Start Guided App Tour", "prompt": "Start guided app tour"},
-                {"label": "What is Digital Arrest?", "prompt": "What is Digital Arrest and how does 1930 work?"},
-            ]
-
-    draft_reply = "\n\n".join(parts)
-    llm_polished = _optional_llm_synthesis(raw, draft_reply, web_info if web_info.get("found") else None, bundle)
     return result(
-        llm_polished or draft_reply,
-        {"web_hit": bool(web_info.get("found"))},
-        pending_enquiry=next_pending,
-        suggestions=out_suggestions,
+        reply_text,
+        data={"sources_used": sources_used, "web_hit": bool(world_res.get("found"))},
+        tone="warm",
+        suggested_replies=(["और विस्तार से समझाएँ", "हिन्दी/English बदलें"] if is_hi else ["Explain more simply", "Check a suspicious message"]),
     )

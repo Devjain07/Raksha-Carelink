@@ -12,19 +12,31 @@ import {
 
 let chatHistory = [];
 let pendingEnquiry = null;
-const DEFAULT_PLACEHOLDER = "Ask Raksha Mitra anything...";
+let isSending = false;
 
 function safeHttpsUrl(url) {
   const s = String(url || "").trim();
   return s.startsWith("https://") ? s : "";
 }
 
+/**
+ * XSS-safe lightweight Markdown formatter: escapes ALL HTML first via esc(),
+ * then converts **bold**, `inline code`, and *italic* safely.
+ */
+function renderSafeMarkdown(rawText) {
+  let html = esc(rawText || "");
+  html = html.replace(/`([^`\n]{1,140})`/g, "<code>$1</code>");
+  html = html.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+  html = html.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?]|$)/g, "$1<em>$2</em>");
+  return html;
+}
+
 async function executeAssistantActions(actions, ctx) {
   for (const act of actions || []) {
     if (act.type === "navigate" && act.mode) {
       ctx.setMode(act.mode);
-    } else if (act.type === "start_tour" && ctx.startGuidedTour) {
-      ctx.startGuidedTour({ topic: act.topic || "" });
+    } else if (act.type === "start_guide_tour" && ctx.startGuideTour) {
+      ctx.startGuideTour({ sectionMode: act.section_mode || null });
     } else if (act.type === "set_lang" && ctx.setLang) {
       ctx.setLang(act.lang);
     } else if (act.type === "set_font" && ctx.setFontXl) {
@@ -77,7 +89,7 @@ export function initAssistantWidget(getCtx) {
   const webToggleEl = document.getElementById("asst-web-toggle");
   const voiceSelectEl = document.getElementById("asst-voice-select");
   const rateSelectEl = document.getElementById("asst-rate-select");
-  const toneSelectEl = document.getElementById("asst-tone-select");
+  const styleSelectEl = document.getElementById("asst-style-select");
   const testVoiceBtn = document.getElementById("asst-test-voice");
 
   if (!drawer || !msgBox) return;
@@ -86,6 +98,13 @@ export function initAssistantWidget(getCtx) {
     .then((caps) => {
       if (caps && typeof caps.cloud_tts === "boolean") {
         setCloudTtsAvailable(caps.cloud_tts);
+      }
+      const subEl = drawer.querySelector(".asst-brand-sub");
+      if (subEl && caps?.knowledge_engines) {
+        const hasLlm = Boolean(caps.knowledge_engines.has_frontier_llm);
+        subEl.textContent = hasLlm
+          ? "Web-Grounded Frontier AI • Voice & Safety"
+          : "Live Global APIs + Safety AI (add key for full LLM)";
       }
     })
     .catch(() => {});
@@ -105,12 +124,8 @@ export function initAssistantWidget(getCtx) {
             `<option value="${esc(v.name)}" ${prefs.voiceName === v.name ? "selected" : ""}>${esc(v.name)} (${esc(v.lang)})</option>`
         )
         .join("");
-    if (rateSelectEl) {
-      rateSelectEl.value = String(prefs.rate || 0.97);
-    }
-    if (toneSelectEl) {
-      toneSelectEl.value = String(prefs.vocalTone || "warm");
-    }
+    if (rateSelectEl) rateSelectEl.value = String(prefs.rate || 0.96);
+    if (styleSelectEl) styleSelectEl.value = prefs.style || "warm";
   };
 
   if ("speechSynthesis" in window && "onvoiceschanged" in window.speechSynthesis) {
@@ -121,33 +136,21 @@ export function initAssistantWidget(getCtx) {
     if (heroEmblem) heroEmblem.classList.toggle("speaking", speaking);
   });
 
-  if (voiceSelectEl) {
-    voiceSelectEl.addEventListener("change", () => {
-      saveVoicePrefs({ voiceName: voiceSelectEl.value });
-    });
-  }
-  if (rateSelectEl) {
-    rateSelectEl.addEventListener("change", () => {
-      saveVoicePrefs({ rate: Number(rateSelectEl.value) });
-    });
-  }
-  if (toneSelectEl) {
-    toneSelectEl.addEventListener("change", () => {
-      saveVoicePrefs({ vocalTone: toneSelectEl.value });
-    });
-  }
-  if (testVoiceBtn) {
-    testVoiceBtn.addEventListener("click", () => {
-      const ctx = getCtx();
-      const langCode = ctx.lang === "hi" ? "hi-IN" : "en-IN";
-      speakText(
-        ctx.lang === "hi"
-          ? "नमस्ते! मैं रक्षा मित्र हूँ, आपकी व्यक्तिगत ए-आई सहायक। क्या आप कोई संदिग्ध लिंक जांचना चाहते हैं, या मैं आपका ऐप टूर शुरू करूँ?"
-          : "Hello! I'm Raksha Mitra, your personal companion. Would you like me to check a suspicious link, or start a gentle guided tour of the app?",
-        langCode
-      );
-    });
-  }
+  voiceSelectEl?.addEventListener("change", () => saveVoicePrefs({ voiceName: voiceSelectEl.value }));
+  rateSelectEl?.addEventListener("change", () => saveVoicePrefs({ rate: Number(rateSelectEl.value) }));
+  styleSelectEl?.addEventListener("change", () => saveVoicePrefs({ style: styleSelectEl.value }));
+
+  testVoiceBtn?.addEventListener("click", () => {
+    const ctx = getCtx();
+    const langCode = ctx.lang === "hi" ? "hi-IN" : "en-IN";
+    speakText(
+      ctx.lang === "hi"
+        ? "नमस्ते! मैं रक्षा मित्र हूँ। आप मुझसे दुनिया के किसी भी विषय पर सवाल पूछ सकती हैं या कोई भी संदिग्ध लिंक जांचवा सकती हैं।"
+        : "Hello! I'm Raksha Mitra, your AI assistant. Ask me anything in the world, or share a suspicious link, call, or message and I'll check it carefully with you.",
+      langCode,
+      { tone: "warm" }
+    );
+  });
 
   const togglePopover = (force) => {
     if (!popover || !settingsBtn) return;
@@ -156,13 +159,11 @@ export function initAssistantWidget(getCtx) {
     settingsBtn.setAttribute("aria-expanded", shouldShow ? "true" : "false");
   };
 
-  if (settingsBtn) {
-    settingsBtn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      populateVoices();
-      togglePopover();
-    });
-  }
+  settingsBtn?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    populateVoices();
+    togglePopover();
+  });
 
   drawer.addEventListener("click", (e) => {
     if (e.target === drawer) {
@@ -176,7 +177,7 @@ export function initAssistantWidget(getCtx) {
   });
 
   const renderMessages = () => {
-    const hasChat = chatHistory.length > 0;
+    const hasChat = chatHistory.length > 0 || isSending;
     if (welcomeEl) welcomeEl.classList.toggle("hidden", hasChat);
     msgBox.classList.toggle("hidden", !hasChat);
     if (homeBtn) homeBtn.classList.toggle("hidden", !hasChat);
@@ -186,20 +187,20 @@ export function initAssistantWidget(getCtx) {
       return;
     }
 
+    const lastIdx = chatHistory.length - 1;
     msgBox.innerHTML =
       `<div class="asst-chat-chips">
-        <button class="chip-btn" data-chip-cmd="Start guided app tour" type="button">Guided Tour</button>
-        <button class="chip-btn" data-chip-cmd="I got a suspicious message or link, can you check it?" type="button">Check Scam</button>
+        <button class="chip-btn" data-chip-cmd="Start the guided tour" type="button">Guide Tour</button>
+        <button class="chip-btn" data-chip-cmd="Someone sent me a suspicious message — is it a scam?" type="button">Scam Check</button>
+        <button class="chip-btn" data-chip-cmd="Weather in Baraut today" type="button">Weather</button>
         <button class="chip-btn" data-chip-cmd="Summarize my full workspace status" type="button">Status</button>
-        <button class="chip-btn" data-chip-cmd="Send silent SOS right now" type="button">Silent SOS</button>
-        <button class="chip-btn" data-chip-cmd="Verify SHA-256 audit chain" type="button">Verify Audit</button>
       </div>` +
       chatHistory
         .map(
           (m, idx) => `
           <div class="asst-msg ${m.role === "user" ? "asst-user" : "asst-bot"}">
             <div class="asst-bubble">
-              <div style="white-space:pre-wrap;">${esc(m.text)}</div>
+              <div style="white-space:pre-wrap;line-height:1.48;">${m.role === "assistant" ? renderSafeMarkdown(m.text) : esc(m.text)}</div>
               ${
                 m.executed?.length
                   ? `<div class="asst-chips-row">
@@ -208,35 +209,38 @@ export function initAssistantWidget(getCtx) {
                   : ""
               }
               ${
-                m.role === "assistant" && idx === chatHistory.length - 1 && m.suggestions?.length
-                  ? `<div class="asst-sug-row">
-                      ${m.suggestions
-                        .map((s) =>
-                          s.fill
-                            ? `<button class="asst-sug-btn" data-sug-fill="${esc(s.fill)}" type="button">${esc(s.label)}</button>`
-                            : `<button class="asst-sug-btn" data-sug-prompt="${esc(s.prompt)}" type="button">${esc(s.label)}</button>`
-                        )
-                        .join("")}
+                m.sources_used?.length
+                  ? `<div class="asst-sources-row">
+                      ${m.sources_used.slice(0, 4).map((s) => `<span class="asst-source-pill">${esc(s)}</span>`).join("")}
                     </div>`
                   : ""
               }
               ${
                 m.citations?.length
-                  ? `<div class="asst-citations">
+                  ? `<div class="asst-citations-grid">
                       ${m.citations
                         .map((c) => {
                           const safe = safeHttpsUrl(c.url);
                           return safe
-                            ? `<a href="${esc(safe)}" target="_blank" rel="noopener noreferrer">🌐 ${esc(c.title)} ↗</a>`
+                            ? `<a class="asst-cite-link" href="${esc(safe)}" target="_blank" rel="noopener noreferrer">↗ ${esc(c.title)}</a>`
                             : "";
                         })
-                        .join(" • ")}
+                        .join("")}
+                    </div>`
+                  : ""
+              }
+              ${
+                m.role === "assistant" && idx === lastIdx && !isSending && m.suggested_replies?.length
+                  ? `<div class="asst-reply-chips">
+                      ${m.suggested_replies
+                        .map((r) => `<button class="asst-reply-chip" data-chip-cmd="${esc(r)}" type="button">${esc(r)}</button>`)
+                        .join("")}
                     </div>`
                   : ""
               }
               ${
                 m.role === "assistant"
-                  ? `<div style="margin-top:0.4rem;">
+                  ? `<div style="margin-top:0.42rem;">
                       <button class="chip-btn asst-speak-btn" data-msg-idx="${idx}" type="button">▶ Listen</button>
                     </div>`
                   : ""
@@ -245,7 +249,10 @@ export function initAssistantWidget(getCtx) {
           </div>
         `
         )
-        .join("");
+        .join("") +
+      (isSending
+        ? `<div class="asst-msg asst-bot"><div class="asst-bubble asst-thinking"><span>Searching live world knowledge & verifying sources</span><span class="asst-dots" aria-hidden="true">...</span></div></div>`
+        : "");
 
     msgBox.scrollTop = msgBox.scrollHeight;
 
@@ -254,26 +261,12 @@ export function initAssistantWidget(getCtx) {
         const item = chatHistory[Number(btn.getAttribute("data-msg-idx"))];
         if (!item) return;
         const ctx = getCtx();
-        speakText(item.text, ctx.lang === "hi" ? "hi-IN" : "en-IN");
+        speakText(item.text, ctx.lang === "hi" ? "hi-IN" : "en-IN", { tone: item.tone || "warm" });
       });
     });
 
     msgBox.querySelectorAll("[data-chip-cmd]").forEach((btn) => {
       btn.addEventListener("click", () => sendMessage(btn.getAttribute("data-chip-cmd") || ""));
-    });
-
-    msgBox.querySelectorAll("[data-sug-prompt]").forEach((btn) => {
-      btn.addEventListener("click", () => sendMessage(btn.getAttribute("data-sug-prompt") || ""));
-    });
-
-    msgBox.querySelectorAll("[data-sug-fill]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const pref = btn.getAttribute("data-sug-fill") || "";
-        if (inputEl) {
-          inputEl.value = pref;
-          inputEl.focus();
-        }
-      });
     });
   };
 
@@ -290,25 +283,29 @@ export function initAssistantWidget(getCtx) {
     drawer.classList.add("hidden");
   };
 
-  if (fab) fab.addEventListener("click", openDrawer);
-  if (headerBtn) headerBtn.addEventListener("click", openDrawer);
-  if (closeBtn) closeBtn.addEventListener("click", closeDrawer);
-  if (homeBtn) {
-    homeBtn.addEventListener("click", () => {
-      chatHistory = [];
-      pendingEnquiry = null;
-      if (inputEl) inputEl.placeholder = DEFAULT_PLACEHOLDER;
-      togglePopover(false);
-      renderMessages();
-    });
-  }
+  fab?.addEventListener("click", openDrawer);
+  headerBtn?.addEventListener("click", openDrawer);
+  closeBtn?.addEventListener("click", closeDrawer);
+  homeBtn?.addEventListener("click", () => {
+    chatHistory = [];
+    pendingEnquiry = null;
+    isSending = false;
+    togglePopover(false);
+    renderMessages();
+  });
 
   const sendMessage = async (textOverride = "") => {
+    if (isSending) return;
     const msg = (textOverride || inputEl.value).trim();
     if (!msg) return;
     if (!textOverride) inputEl.value = "";
     togglePopover(false);
-    chatHistory.push({ role: "user", text: msg, executed: [], citations: [], suggestions: [] });
+
+    // Send up to last 8 turns as memory context BEFORE appending current turn
+    const historySnapshot = chatHistory.slice(-8).map((m) => ({ role: m.role, text: m.text }));
+
+    chatHistory.push({ role: "user", text: msg, executed: [], citations: [], sources_used: [], suggested_replies: [] });
+    isSending = true;
     renderMessages();
 
     const ctx = getCtx();
@@ -322,21 +319,21 @@ export function initAssistantWidget(getCtx) {
             mode: ctx.mode,
             lang: ctx.lang,
             pending_enquiry: pendingEnquiry,
-            history: chatHistory.slice(-6).map((m) => ({ role: m.role, text: m.text })),
+            history: historySnapshot,
           },
         }),
       });
       pendingEnquiry = res.pending_enquiry || null;
-      if (inputEl) {
-        inputEl.placeholder = res.input_placeholder || DEFAULT_PLACEHOLDER;
-      }
       chatHistory.push({
         role: "assistant",
         text: res.reply || "Done.",
+        tone: res.tone || "warm",
         executed: res.executed || [],
+        sources_used: res.sources_used || res.data?.sources_used || [],
         citations: res.citations || [],
-        suggestions: res.suggestions || [],
+        suggested_replies: res.suggested_replies || [],
       });
+      isSending = false;
       renderMessages();
 
       if (res.refresh_needed) {
@@ -345,50 +342,51 @@ export function initAssistantWidget(getCtx) {
       if (res.actions?.length) {
         await executeAssistantActions(res.actions, ctx);
       }
-      if (autoSpeakEl?.checked && res.reply && !(res.actions || []).some((a) => a.type === "read_aloud" || a.type === "stop_reading" || a.type === "start_tour")) {
-        speakText(res.reply, ctx.lang === "hi" ? "hi-IN" : "en-IN");
+      if (
+        autoSpeakEl?.checked &&
+        res.reply &&
+        !(res.actions || []).some((a) => a.type === "read_aloud" || a.type === "stop_reading" || a.type === "start_guide_tour")
+      ) {
+        speakText(res.reply, ctx.lang === "hi" ? "hi-IN" : "en-IN", { tone: res.tone || "warm" });
       }
     } catch (err) {
+      isSending = false;
       chatHistory.push({
         role: "assistant",
         text: `Unable to process request: ${err.message}`,
+        tone: "alert",
         executed: [],
+        sources_used: [],
         citations: [],
-        suggestions: [],
+        suggested_replies: [],
       });
       renderMessages();
     }
   };
 
-  if (sendBtn) sendBtn.addEventListener("click", () => sendMessage());
-  if (inputEl) {
-    inputEl.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && !e.shiftKey) {
-        e.preventDefault();
-        sendMessage();
-      }
-    });
-  }
+  sendBtn?.addEventListener("click", () => sendMessage());
+  inputEl?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      sendMessage();
+    }
+  });
 
-  if (micBtn) {
-    micBtn.addEventListener("click", () => {
-      const ctx = getCtx();
-      startVoiceInput(
-        (transcript) => {
-          inputEl.value = transcript;
-          ctx.toast("Voice captured — sending to Raksha Mitra!");
-          sendMessage(transcript);
-        },
-        (errMsg) => ctx.toast(errMsg),
-        ctx.lang === "hi" ? "hi-IN" : "en-IN"
-      );
-    });
-  }
+  micBtn?.addEventListener("click", () => {
+    const ctx = getCtx();
+    startVoiceInput(
+      (transcript) => {
+        inputEl.value = transcript;
+        ctx.toast("Voice captured — sending to Raksha Mitra!");
+        sendMessage(transcript);
+      },
+      (errMsg) => ctx.toast(errMsg),
+      ctx.lang === "hi" ? "hi-IN" : "en-IN"
+    );
+  });
 
   drawer.querySelectorAll("[data-asst-prompt]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      sendMessage(btn.getAttribute("data-asst-prompt") || "");
-    });
+    btn.addEventListener("click", () => sendMessage(btn.getAttribute("data-asst-prompt") || ""));
   });
 
   drawer.querySelectorAll("[data-asst-fill]").forEach((btn) => {
