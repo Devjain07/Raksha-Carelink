@@ -187,6 +187,7 @@ class AuthRegistry:
         display_name: str,
         default_db: Database,
         profile_seed: dict[str, Any] | None = None,
+        cipher: VaultCipher | None = None,
     ) -> tuple[bool, str, int, dict[str, Any]]:
         clean_user = str(username or "").strip().lower()
         if not USERNAME_RE.fullmatch(clean_user) or clean_user in RESERVED_USERNAMES:
@@ -203,6 +204,7 @@ class AuthRegistry:
         raw_recovery = f"RCV-{secrets.token_hex(2).upper()}-{secrets.token_hex(2).upper()}"
         rec_salt, rec_hash = hash_password(raw_recovery)
 
+        totp_setup: dict[str, str] | None = None
         with self.connect(sync_cloud=True) as conn:
             if conn.execute("SELECT id FROM user_accounts WHERE username = ?", (clean_user,)).fetchone():
                 return False, "An account with that username already exists.", 409, {}
@@ -217,7 +219,16 @@ class AuthRegistry:
                 """,
                 (clean_user, clean_name[:80], space_id, pw_salt, pw_hash, rec_salt, rec_hash, now, now),
             )
-            user_row = conn.execute("SELECT * FROM user_accounts WHERE id = ?", (int(cur.lastrowid),)).fetchone()
+            user_id = int(cur.lastrowid)
+            if cipher is not None:
+                totp_secret = generate_totp_secret()
+                enc_pending = cipher.encrypt_text(totp_secret, context=f"totp:{user_id}")
+                conn.execute("UPDATE user_accounts SET totp_pending_enc = ? WHERE id = ?", (enc_pending, user_id))
+                totp_setup = {
+                    "otpauth_uri": build_otpauth_uri(clean_user, totp_secret, issuer="RakshaCareLink"),
+                    "secret_manual": totp_secret,
+                }
+            user_row = conn.execute("SELECT * FROM user_accounts WHERE id = ?", (user_id,)).fetchone()
 
         # Provision an isolated personal database free of any other user's or demo's medical/scam data
         user_db = get_database_for_space(space_id, default_db)
@@ -226,11 +237,14 @@ class AuthRegistry:
         user_db.initialize_private_user_profile(seed)
         user_db.log_audit("AUTH_GUARD", "REGISTER_PRIVATE_PROFILE", clean_user, "local", "ISOLATED_OK")
 
+        payload: dict[str, Any] = {"user": self._public_user(user_row), "recovery_code": raw_recovery}
+        if totp_setup is not None:
+            payload["totp_setup"] = totp_setup
         return (
             True,
-            "Private isolated profile created!",
+            "Private isolated profile created! Activate Microsoft Authenticator 2FA to block unauthorized logins.",
             201,
-            {"user": self._public_user(user_row), "recovery_code": raw_recovery},
+            payload,
         )
 
     def login_user(self, username: str, password: str) -> tuple[bool, str, int, dict[str, Any]]:

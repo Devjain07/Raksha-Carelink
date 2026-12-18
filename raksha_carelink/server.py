@@ -328,6 +328,7 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
         ip = self._client_ip()
         quarantined, q_retry = self.limiter.is_quarantined(ip)
         if quarantined:
+            self.waf.record_outcome(True, "FIREWALL_IP_QUARANTINE")
             self._send_json(
                 HTTPStatus.FORBIDDEN,
                 {
@@ -341,6 +342,7 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
 
         allowed, remaining, retry_after = self.limiter.check(ip, is_sensitive=is_sensitive, is_auth=is_auth)
         if not allowed:
+            self.waf.record_outcome(True, "RATE_LIMIT_BLOCK")
             self.db.log_audit("ANONYMOUS", "RATE_LIMIT_BLOCK", path, ip, "429_BLOCKED")
             self._send_json(
                 HTTPStatus.TOO_MANY_REQUESTS,
@@ -350,6 +352,7 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
             return False
 
         blocked, rule_id, reason = self.waf.inspect_request(path, query_str, body, headers=self.headers, allow_pdf=allow_pdf)
+        self.waf.record_outcome(blocked, rule_id)
         if blocked:
             incident_id = f"WAF-{secrets.token_hex(4).upper()}"
             just_quarantined = self.limiter.record_threat_strike(ip)
@@ -468,6 +471,41 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
             return
         self._handle_api_patch(path, body, query)
 
+    def _block_disallowed_method(self, method_name: str) -> None:
+        path, _, _ = self._resolve_request_target()
+        ip = self._client_ip()
+        incident_id = f"WAF-{secrets.token_hex(4).upper()}"
+        self.waf.record_outcome(True, "HTTP_METHOD_BLOCKED")
+        self.limiter.record_threat_strike(ip)
+        self.db.log_audit("WAF_SHIELD", f"BLOCK_HTTP_{method_name}", f"{path} ({incident_id})", ip, "405_BLOCKED")
+        self._send_json(
+            HTTPStatus.METHOD_NOT_ALLOWED,
+            {
+                "error": f"Blocked by RakshaCareLink Firewall: HTTP {method_name} method is prohibited.",
+                "rule": "HTTP_METHOD_BLOCKED",
+                "incident_ref": incident_id,
+            },
+            extra_headers={"X-WAF-Blocked": "HTTP_METHOD_BLOCKED", "Allow": "GET, POST, PATCH, HEAD"},
+        )
+
+    def do_PUT(self) -> None:
+        self._block_disallowed_method("PUT")
+
+    def do_DELETE(self) -> None:
+        self._block_disallowed_method("DELETE")
+
+    def do_TRACE(self) -> None:
+        self._block_disallowed_method("TRACE")
+
+    def do_CONNECT(self) -> None:
+        self._block_disallowed_method("CONNECT")
+
+    def do_OPTIONS(self) -> None:
+        self.send_response(HTTPStatus.NO_CONTENT)
+        self.send_header("Allow", "GET, POST, PATCH, HEAD")
+        self._apply_common_headers()
+        self.end_headers()
+
     def _handle_api_get(self, path: str, query: dict[str, list[str]]) -> None:
         if path == "/api/health":
             self._send_json(
@@ -574,18 +612,21 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
                 HTTPStatus.OK,
                 {
                     "workspace_id": db.space_id,
-                    "waf_rules_count": len(WAF_SIGNATURES) + 4,
+                    "waf_rules_count": len(WAF_SIGNATURES) + 5,
                     "waf_categories": [r[0] for r in WAF_SIGNATURES] + [
                         "AI_PROMPT_INJECTION",
                         "MALWARE_UPLOAD_GUARD",
                         "HEADER_INJECTION_CRLF",
                         "JSON_DOS_LIMIT",
+                        "HTTP_METHOD_BLOCKED",
                     ],
+                    "firewall_telemetry": self.waf.get_telemetry(),
                     "rate_limiter": {
                         "general_per_min": self.limiter.general_limit,
                         "sensitive_per_min": self.limiter.sensitive_limit,
                         "auth_per_min": self.limiter.auth_limit,
                         "quarantine_threshold": self.limiter.quarantine_threshold,
+                        "active_quarantines": self.limiter.active_quarantine_count(),
                     },
                     "headers_enforced": list(build_security_headers().keys()),
                     "csrf_protection": "HMAC-SHA256 + SameSite=Strict HttpOnly Cookie + Origin Check",
@@ -713,6 +754,7 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
                     "caregiver_name": body.get("caregiver_name"),
                     "caregiver_phone": body.get("caregiver_phone"),
                 },
+                cipher=self.vault_cipher,
             )
             if not ok:
                 self._send_json(code, {"error": msg})
@@ -720,9 +762,23 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
             user = out["user"]
             sess_tok = self.sessions.issue_session(user["id"], user["username"], user["space_id"], user["token_version"])
             self.db.log_audit("AUTH_GUARD", "REGISTER_USER_ACCOUNT", user["username"], ip, "CREATED")
+            reg_payload: dict[str, Any] = {
+                "authenticated": True,
+                "user": user,
+                "recovery_code": out["recovery_code"],
+                "message": msg,
+            }
+            if out.get("totp_setup"):
+                setup = out["totp_setup"]
+                qr_svg = generate_qr_svg(setup["otpauth_uri"], module_px=5, quiet_zone=3)
+                reg_payload["totp_setup"] = {
+                    "otpauth_uri": setup["otpauth_uri"],
+                    "secret_manual": setup["secret_manual"],
+                    "qr_svg": qr_svg,
+                }
             self._send_json(
                 code,
-                {"authenticated": True, "user": user, "recovery_code": out["recovery_code"], "message": msg},
+                reg_payload,
                 extra_headers={"Set-Cookie": f"rc_auth_session={sess_tok}; {self._cookie_suffix()}; Max-Age=86400"},
             )
             return
@@ -1259,6 +1315,7 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
                 return
             out = handle_assistant_chat(db, msg, context=body.get("context") or {}, client_ip=ip)
             if out.get("security_blocked"):
+                self.waf.record_outcome(True, "AI_PROMPT_INJECTION")
                 self.limiter.record_threat_strike(ip)
             self._send_json(HTTPStatus.OK, out)
             return

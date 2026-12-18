@@ -47,6 +47,7 @@ let currentLang = localStorage.getItem("rc_lang") || "en";
 let currentBundle = null;
 let authUser = null;
 let latestRecoveryCode = "";
+let latestTotpSetup = null;
 let pendingPreAuthToken = "";
 let sosTimer = null;
 let autoBeaconTimer = null;
@@ -161,7 +162,9 @@ function updateSpaceBadge() {
     btnSpace.textContent = authUser ? `Vault: ${spaceId}` : `Space: ${spaceId}`;
   }
   if (btnAuth) {
-    btnAuth.textContent = authUser ? `Locked: ${authUser.display_name}` : "Private Profiles";
+    btnAuth.textContent = authUser
+      ? (authUser.totp_enabled ? `2FA Locked: ${authUser.display_name}` : `Setup 2FA: ${authUser.display_name}`)
+      : "Private Profiles";
     btnAuth.classList.toggle("active", Boolean(authUser));
   }
 }
@@ -279,6 +282,8 @@ function getTourCtx() {
     mode: currentMode,
     toast,
     setMode,
+    openAuthModal,
+    openWorkspaceModal,
   };
 }
 
@@ -495,17 +500,27 @@ function openAuthModal() {
     guestPanel.classList.add("hidden");
     signedPanel.classList.remove("hidden");
     const has2fa = Boolean(authUser.totp_enabled);
-    summaryEl.innerHTML = `User: <strong>${esc(authUser.username)}</strong> (${esc(authUser.display_name)}) • Isolated Vault ID: <code>${esc(authUser.space_id)}</code> • 2FA: <strong>${has2fa ? "Microsoft Authenticator ACTIVE" : "Not Enabled"}</strong>`;
+    summaryEl.innerHTML = `User: <strong>${esc(authUser.username)}</strong> (${esc(authUser.display_name)}) • Isolated Vault ID: <code>${esc(authUser.space_id)}</code> • 2FA: <strong>${has2fa ? "Microsoft Authenticator ACTIVE ✓" : "2FA Pending Activation"}</strong>`;
     const statusLine = document.getElementById("auth-2fa-status-line");
+    const bannerEl = document.getElementById("auth-2fa-mandatory-banner");
     const setupBox = document.getElementById("auth-2fa-setup-controls");
     const disBox = document.getElementById("auth-2fa-disable-controls");
+    const qrPanel = document.getElementById("auth-2fa-qr-panel");
+    const qrBox = document.getElementById("auth-2fa-qr-box");
+    const secTxt = document.getElementById("auth-2fa-secret-txt");
     if (statusLine) {
       statusLine.textContent = has2fa
-        ? "Status: Microsoft Authenticator 2FA is ACTIVE (Confidential Docs Vault Ready)"
-        : "Status: Not enabled — enable 2FA below to protect login & unlock Confidential Docs";
+        ? "Status: Microsoft Authenticator 2FA is ACTIVE — every sign-in & Confidential Vault unlock requires your 6-digit code."
+        : "Status: Microsoft Authenticator 2FA pending — scan the QR below and confirm your 6-digit code to block unauthorized logins.";
     }
+    if (bannerEl) bannerEl.classList.toggle("hidden", has2fa);
     if (setupBox) setupBox.classList.toggle("hidden", has2fa);
     if (disBox) disBox.classList.toggle("hidden", !has2fa);
+    if (!has2fa && latestTotpSetup && qrPanel && qrBox) {
+      qrPanel.classList.remove("hidden");
+      qrBox.innerHTML = latestTotpSetup.qr_svg || "";
+      if (secTxt) secTxt.textContent = latestTotpSetup.secret_manual || "";
+    }
     if (latestRecoveryCode) {
       recBox.classList.remove("hidden");
       recText.textContent = latestRecoveryCode;
@@ -569,8 +584,13 @@ function setupControls() {
       });
       authUser = res.user;
       latestRecoveryCode = res.recovery_code || "";
+      latestTotpSetup = res.totp_setup || null;
       setCurrentSpaceId(res.user.space_id);
-      toast("Isolated private profile created! Save your recovery code.");
+      toast(
+        latestTotpSetup
+          ? "Profile created! Scan the Microsoft Authenticator QR code below & enter your 6-digit code to lock login."
+          : "Isolated private profile created! Save your recovery code."
+      );
       openAuthModal();
       await refresh();
     } catch (err) {
@@ -644,6 +664,7 @@ function setupControls() {
         method: "POST",
         body: JSON.stringify({ password: pw }),
       });
+      latestTotpSetup = { qr_svg: res.qr_svg || "", secret_manual: res.secret_manual || "" };
       document.getElementById("auth-2fa-qr-panel")?.classList.remove("hidden");
       const qrBox = document.getElementById("auth-2fa-qr-box");
       if (qrBox) qrBox.innerHTML = res.qr_svg || "";
@@ -652,6 +673,17 @@ function setupControls() {
       toast("Scan the QR code in Microsoft Authenticator and enter the 6-digit code.");
     } catch (err) {
       toast(err.message);
+    }
+  });
+
+  document.getElementById("btn-auth-2fa-copy-secret")?.addEventListener("click", async () => {
+    const sec = document.getElementById("auth-2fa-secret-txt")?.textContent?.trim() || "";
+    if (!sec) return;
+    try {
+      await navigator.clipboard.writeText(sec);
+      toast("Microsoft Authenticator setup key copied!");
+    } catch {
+      toast(`Manual key: ${sec}`);
     }
   });
 
@@ -667,10 +699,11 @@ function setupControls() {
         body: JSON.stringify({ totp_code: code }),
       });
       authUser = res.user;
+      latestTotpSetup = null;
       document.getElementById("auth-2fa-pw").value = "";
       document.getElementById("auth-2fa-confirm-code").value = "";
       document.getElementById("auth-2fa-qr-panel")?.classList.add("hidden");
-      toast(res.message || "2FA enabled!");
+      toast(res.message || "Microsoft Authenticator 2FA active! Nobody can sign in without your code.");
       openAuthModal();
       await refresh();
     } catch (err) {
@@ -707,6 +740,8 @@ function setupControls() {
     purgePrivateBrowserCache(oldSpace);
     authUser = null;
     latestRecoveryCode = "";
+    latestTotpSetup = null;
+    pendingPreAuthToken = "";
     setCurrentSpaceId("DEMO-INDIA");
     document.getElementById("auth-modal").classList.add("hidden");
     toast("Private profile locked & local cache cleared.");

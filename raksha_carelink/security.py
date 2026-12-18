@@ -81,6 +81,20 @@ WAF_SIGNATURES: list[tuple[str, str, re.Pattern[str]]] = [
         "Detected LDAP directory filter injection payload",
         re.compile(r"(?:\)\(\s*(?:uid|cn|objectclass|mail)\s*=|\(\|\s*\(|\(&\s*\(\s*objectclass)", re.I),
     ),
+    (
+        "SCANNER_BOT_PROBE",
+        "Detected automated vulnerability scanner or restricted config/admin path probe",
+        re.compile(
+            r"(?:^/(?:\.env|\.git|\.svn|\.hg|wp-admin|wp-login\.php|wp-content|phpmyadmin|pma|adminer|actuator|xmlrpc\.php|cgi-bin|boaform|HNAP1|solr/admin|manager/html)\b"
+            r"|\b(?:sqlmap|nikto|nessus|openvas|acunetix|w3af|dirbuster|gobuster|ffuf|nuclei|masscan|nmap\s+scripting)\b)",
+            re.I,
+        ),
+    ),
+    (
+        "UNICODE_BIDI_SMUGGLING",
+        "Detected hidden bidirectional Unicode override control characters",
+        re.compile(r"[\u202a-\u202e\u2066-\u2069]"),
+    ),
 ]
 
 AI_PROMPT_INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
@@ -160,7 +174,32 @@ def inspect_data_url_malware(location: str, value: str, allow_pdf: bool = False)
 
 
 class WAFEngine:
-    """In-process Web Application Firewall inspecting headers, paths, queries, uploads, and JSON inputs."""
+    """Enterprise Web Application Firewall inspecting headers, paths, queries, uploads, and JSON payloads with live telemetry."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._total_inspected = 0
+        self._total_blocked = 0
+        self._blocked_by_category: dict[str, int] = defaultdict(int)
+        self._last_blocked_at = ""
+
+    def record_outcome(self, blocked: bool, rule_id: str = "") -> None:
+        with self._lock:
+            self._total_inspected += 1
+            if blocked:
+                self._total_blocked += 1
+                if rule_id:
+                    self._blocked_by_category[rule_id] += 1
+                self._last_blocked_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+    def get_telemetry(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "total_inspected": self._total_inspected,
+                "total_blocked": self._total_blocked,
+                "blocked_by_category": dict(self._blocked_by_category),
+                "last_blocked_at": self._last_blocked_at,
+            }
 
     def inspect_value(self, location: str, value: str, allow_pdf: bool = False) -> tuple[bool, str, str]:
         """Return (blocked, rule_id, reason) if value triggers a WAF or anti-malware signature."""
@@ -258,6 +297,11 @@ class SlidingWindowRateLimiter:
         self._auth_hits: dict[str, deque[float]] = defaultdict(deque)
         self._threat_strikes: dict[str, deque[float]] = defaultdict(deque)
         self._quarantined_until: dict[str, float] = {}
+
+    def active_quarantine_count(self) -> int:
+        now = time.monotonic()
+        with self._lock:
+            return sum(1 for until in self._quarantined_until.values() if until > now)
 
     def is_quarantined(self, client_ip: str) -> tuple[bool, int]:
         now = time.monotonic()

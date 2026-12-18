@@ -1190,7 +1190,9 @@ body.high-contrast .asst-sug-btn {
   left: 50%;
   bottom: 18px;
   transform: translateX(-50%);
-  width: min(560px, calc(100vw - 24px));
+  width: min(620px, calc(100vw - 24px));
+  max-height: calc(100vh - 28px);
+  overflow-y: auto;
   background: #ffffff;
   color: #0f172a;
   border: 2px solid #163b84;
@@ -1198,6 +1200,59 @@ body.high-contrast .asst-sug-btn {
   padding: 1.05rem 1.2rem;
   box-shadow: 0 24px 60px rgba(15, 23, 42, 0.34);
   z-index: 265;
+}
+
+.tour-tracks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-bottom: 0.55rem;
+}
+
+.tour-track-chip {
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #1e293b;
+  border-radius: 999px;
+  padding: 0.24rem 0.58rem;
+  font-size: 0.72rem;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.tour-track-chip.active {
+  background: #0f766e;
+  color: #ffffff;
+  border-color: #0f766e;
+}
+
+.tour-step-how {
+  margin: 0 0 0.55rem;
+  padding-left: 1.2rem;
+  display: grid;
+  gap: 0.28rem;
+  font-size: 0.85rem;
+  line-height: 1.45;
+  color: #0f172a;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  padding-top: 0.52rem;
+  padding-bottom: 0.52rem;
+  padding-right: 0.65rem;
+}
+
+body.high-contrast .tour-step-how,
+body.high-contrast .tour-track-chip {
+  background: #1f2937;
+  color: #ffffff;
+  border-color: #64748b;
+}
+
+body.high-contrast .tour-track-chip.active {
+  background: #facc15;
+  color: #111827;
+  border-color: #facc15;
 }
 
 .tour-card-top {
@@ -1334,7 +1389,280 @@ body.high-contrast .tour-step-tip {
   border-color: #facc15;
 }
 
+.print-only { display: none; }
+
+.ice-sheet {
+  border: 3px solid var(--danger);
+  padding: 1.15rem;
+}
+
+.ice-ems-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 1rem;
+  flex-wrap: wrap;
+  background: linear-gradient(135deg, #991b1b 0%, #dc2626 100%);
+  color: #ffffff;
+  padding: 1rem 1.15rem;
+  border-radius: 14px;
+}
+
+.ice-ems-kicker {
+  font-size: 0.74rem;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  opacity: 0.92;
+}
+
+.ice-patient-name {
+  margin: 0.2rem 0;
+  font-size: 1.6rem;
+  line-height: 1.2;
+}
+
+.ice-demo-meta {
+  font-size: 1rem;
+  font-weight: 600;
+  opacity: 0.92;
+}
+
+.ice-id-strip {
+  display: flex;
+  gap: 0.85rem;
+  flex-wrap: wrap;
+  font-size: 0.84rem;
+  margin-top: 0.35rem;
+}
+
+.ice-id-strip code {
+  background: rgba(255, 255, 255, 0.2);
+  color: #ffffff;
+}
+
+.ice-blood-cluster {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0.45rem;
+}
+
+.ice-blood-pill {
+  background: #ffffff;
+  color: #b91c1c;
+  padding: 0.42rem 0.95rem;
+  border-radius: 999px;
+  font-weight: 900;
+  font-size: 1.22rem;
+  letter-spacing: 0.02em;
+}
+
+.ice-critical-strip {
+  margin-top: 0.85rem;
+  padding: 0.85rem 1rem;
+  border-radius: 12px;
+  border: 2px solid #dc2626;
+  background: #fef2f2;
+  color: #7f1d1d;
+  display: grid;
+  gap: 0.55rem;
+}
+
+.ice-critical-title {
+  font-size: 0.75rem;
+  font-weight: 900;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.ice-critical-val {
+  font-size: 1rem;
+  font-weight: 800;
+}
+
+.ice-contra-box {
+  padding-top: 0.45rem;
+  border-top: 1px dashed #fca5a5;
+}
+
+.ice-subcard {
+  margin: 0;
+  background: var(--surface-alt);
+}
+
+.ice-med-list {
+  display: grid;
+  gap: 0.45rem;
+  margin-top: 0.35rem;
+}
+
+.ice-med-row {
+  padding: 0.45rem 0.6rem;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.ice-vitals-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.45rem;
+  margin: 0.35rem 0;
+}
+
+.ice-vitals-grid > div {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.45rem;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+}
+
+.ice-vitals-grid span {
+  font-size: 0.72rem;
+  color: var(--muted);
+  font-weight: 700;
+}
+
+.ice-vitals-grid strong {
+  font-size: 1rem;
+  color: var(--text);
+}
+
+.ice-vitals-grid small {
+  font-size: 0.7rem;
+  color: var(--muted);
+}
+
+.ice-contact-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  padding: 0.45rem 0.6rem;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.ice-call-btn {
+  padding: 0.3rem 0.7rem;
+  min-height: 34px;
+  font-size: 0.8rem;
+}
+
+.ice-wallet-card {
+  border: 2px dashed #0f172a;
+  border-radius: 12px;
+  overflow: hidden;
+  background: #ffffff;
+  color: #0f172a;
+}
+
+.ice-wallet-top {
+  background: #0f172a;
+  color: #ffffff;
+  padding: 0.42rem 0.75rem;
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.76rem;
+}
+
+.ice-wallet-body {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding: 0.65rem 0.75rem;
+}
+
+.ice-wallet-details {
+  font-size: 0.78rem;
+  line-height: 1.4;
+}
+
+.ice-wallet-allergy {
+  color: #b91c1c;
+  font-weight: 900;
+  margin: 0.15rem 0;
+}
+
+.ice-wallet-qr {
+  width: 78px;
+  flex-shrink: 0;
+}
+
+.ice-wallet-qr svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.75rem;
+}
+
+@media (max-width: 768px) {
+  .stat-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.stat-tile {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 0.85rem 1rem;
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.04);
+}
+
+.stat-label {
+  font-size: 0.78rem;
+  font-weight: 800;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.stat-num {
+  font-size: 1.65rem;
+  font-weight: 900;
+  margin-top: 0.2rem;
+  color: var(--text);
+}
+
+.sec-mini-card {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 0.72rem 0.85rem;
+  font-size: 0.84rem;
+  line-height: 1.45;
+  display: grid;
+  gap: 0.25rem;
+}
+
 @media print {
   .no-print { display: none !important; }
+  .print-only { display: inline !important; }
   body { background: #fff; }
+  body.print-wallet-only .ice-sheet {
+    border: none;
+    padding: 0;
+    box-shadow: none;
+  }
+  body.print-wallet-only #ice-full-card > *:not(.grid-2),
+  body.print-wallet-only #ice-full-card .grid-2 > div:first-child,
+  body.print-wallet-only #ice-full-card .grid-2 > div:last-child > .card {
+    display: none !important;
+  }
+  body.print-wallet-only #ice-wallet-card {
+    max-width: 92mm;
+    border-width: 1.5pt;
+  }
 }

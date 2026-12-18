@@ -35,9 +35,28 @@ export async function renderSecurityView(container, bundle, ctx) {
     statusData = await apiRequest("/api/security/status");
   } catch {
     statusData = {
-      waf_rules_count: 4,
-      waf_categories: ["SQL_INJECTION", "XSS_INJECTION", "PATH_TRAVERSAL", "CMD_INJECTION"],
-      rate_limiter: { general_per_min: 180, sensitive_per_min: 40 },
+      waf_rules_count: 17,
+      waf_categories: [
+        "SQL_INJECTION",
+        "XSS_INJECTION",
+        "PATH_TRAVERSAL",
+        "CMD_INJECTION",
+        "SSRF_PROBE",
+        "SSTI_PROTOTYPE_POLLUTION",
+        "XXE_XML_INJECTION",
+        "NOSQL_INJECTION",
+        "LOG4J_JNDI",
+        "LDAP_INJECTION",
+        "SCANNER_BOT_PROBE",
+        "UNICODE_BIDI_SMUGGLING",
+        "AI_PROMPT_INJECTION",
+        "MALWARE_UPLOAD_GUARD",
+        "HEADER_INJECTION_CRLF",
+        "JSON_DOS_LIMIT",
+        "HTTP_METHOD_BLOCKED",
+      ],
+      firewall_telemetry: { total_inspected: 0, total_blocked: 0, blocked_by_category: {}, last_blocked_at: "" },
+      rate_limiter: { general_per_min: 180, sensitive_per_min: 40, auth_per_min: 12, quarantine_threshold: 10, active_quarantines: 0 },
       headers_enforced: ["Content-Security-Policy", "X-Frame-Options", "Strict-Transport-Security"],
       csrf_protection: "HMAC-SHA256 + SameSite=Strict HttpOnly Cookie",
       audit_chain: bundle.audit_chain || { valid: true, checked_entries: 0 },
@@ -47,16 +66,18 @@ export async function renderSecurityView(container, bundle, ctx) {
 
   const chainOk = Boolean(statusData.audit_chain?.valid);
   const existingCipher = localStorage.getItem(VAULT_STORAGE_KEY);
+  const telem = statusData.firewall_telemetry || { total_inspected: 0, total_blocked: 0, blocked_by_category: {}, last_blocked_at: "" };
+  const blockedCats = Object.entries(telem.blocked_by_category || {});
 
   container.innerHTML = `
     <section class="security-banner">
       <div style="display:flex;align-items:center;gap:1rem;flex-wrap:wrap;">
         ${securityShieldSvg(chainOk)}
         <div>
-          <div style="font-size:0.78rem;font-weight:800;letter-spacing:0.06em;">OWASP TOP 10 &amp; HEALTHCARE DEFENSE-IN-DEPTH</div>
-          <h1 style="margin:0.15rem 0 0;font-size:1.5rem;">Active Security Firewall, CSRF Guard &amp; Zero-Knowledge Vault</h1>
+          <div style="font-size:0.78rem;font-weight:800;letter-spacing:0.06em;">ENTERPRISE SOC FIREWALL • OWASP TOP 10 &amp; ABDM ePHI GUARD</div>
+          <h1 style="margin:0.15rem 0 0;font-size:1.5rem;">Multi-Layer Enterprise Firewall, CSRF Guard &amp; Zero-Knowledge Vault</h1>
           <div style="opacity:0.9;">
-            WAF Rules: ${esc(statusData.waf_rules_count)} Categories •
+            Active WAF Shields: ${esc(statusData.waf_rules_count)} Modules •
             Audit Chain: <strong>${chainOk ? "TAMPER-FREE VERIFIED" : "INTEGRITY ERROR"}</strong> (${esc(statusData.audit_chain?.checked_entries || 0)} entries)
           </div>
         </div>
@@ -64,38 +85,101 @@ export async function renderSecurityView(container, bundle, ctx) {
       <button id="btn-verify-chain" class="btn btn-teal btn-lg" type="button">Verify SHA-256 Audit Chain</button>
     </section>
 
+    <div class="stat-grid" style="margin-bottom:1rem;">
+      <div class="stat-tile">
+        <div class="stat-label">Requests Inspected</div>
+        <div class="stat-num" id="fw-stat-inspected">${esc(telem.total_inspected || 0)}</div>
+      </div>
+      <div class="stat-tile">
+        <div class="stat-label">Threats Blocked</div>
+        <div class="stat-num" id="fw-stat-blocked" style="color:var(--danger);">${esc(telem.total_blocked || 0)}</div>
+      </div>
+      <div class="stat-tile">
+        <div class="stat-label">WAF Signature Shields</div>
+        <div class="stat-num" style="color:var(--teal);">${esc(statusData.waf_rules_count)}</div>
+      </div>
+      <div class="stat-tile">
+        <div class="stat-label">Quarantined Attacker IPs</div>
+        <div class="stat-num">${esc(statusData.rate_limiter?.active_quarantines || 0)}</div>
+      </div>
+    </div>
+
     <div class="grid-3" style="margin-bottom:1rem;">
       <div class="card">
-        <span class="badge badge-ok">11-CATEGORY FIREWALL</span>
-        <h3 class="card-title" style="margin-top:0.35rem;">WAF &amp; Anti-Malware Shield</h3>
-        <div class="muted">${statusData.waf_categories.map(esc).join(" • ")}</div>
+        <span class="badge badge-ok">${esc(statusData.waf_rules_count)}-MODULE DEEP WAF</span>
+        <h3 class="card-title" style="margin-top:0.35rem;">Payload, Scanner &amp; Malware Shield</h3>
+        <div class="muted" style="font-size:0.84rem;">${(statusData.waf_categories || []).map(esc).join(" • ")}</div>
+        ${
+          blockedCats.length
+            ? `<div style="margin-top:0.55rem;display:flex;gap:0.35rem;flex-wrap:wrap;">
+                ${blockedCats.map(([k, v]) => `<span class="badge badge-scam">${esc(k)}: ${esc(v)}</span>`).join("")}
+              </div>`
+            : `<div class="muted" style="margin-top:0.55rem;font-size:0.8rem;">Live telemetry: 0 malicious strikes intercepted in current server worker.</div>`
+        }
       </div>
       <div class="card">
-        <span class="badge badge-ok">ANTI-IDOR ISOLATED</span>
+        <span class="badge badge-ok">ANTI-IDOR &amp; 2FA ISOLATED</span>
         <h3 class="card-title" style="margin-top:0.35rem;">CSP + CSRF + Profile Isolation</h3>
-        <div class="muted">${esc(statusData.csrf_protection)} • ${esc(statusData.profile_isolation || "PBKDF2-SHA256 + HttpOnly Session")}</div>
+        <div class="muted" style="font-size:0.84rem;">${esc(statusData.csrf_protection)} • ${esc(statusData.profile_isolation || "PBKDF2-SHA256 + Microsoft Authenticator 2FA")}</div>
       </div>
       <div class="card">
         <span class="badge badge-ok">ADAPTIVE QUARANTINE</span>
         <h3 class="card-title" style="margin-top:0.35rem;">Rate Limiter &amp; IP Auto-Ban</h3>
-        <div class="muted">${esc(statusData.rate_limiter.general_per_min)}/min API • ${esc(statusData.rate_limiter.sensitive_per_min)}/min Sensitive • ${esc(statusData.rate_limiter.auth_per_min || 12)}/min Auth • Auto-quarantine after ${esc(statusData.rate_limiter.quarantine_threshold || 10)} strikes</div>
+        <div class="muted" style="font-size:0.84rem;">${esc(statusData.rate_limiter.general_per_min)}/min API • ${esc(statusData.rate_limiter.sensitive_per_min)}/min Sensitive • ${esc(statusData.rate_limiter.auth_per_min || 12)}/min Auth • Auto-quarantine after ${esc(statusData.rate_limiter.quarantine_threshold || 10)} strikes</div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:1rem;">
+      <h2 class="card-title">6-Layer Enterprise Firewall Defense Matrix</h2>
+      <div class="grid-3" style="gap:0.65rem;margin-top:0.5rem;">
+        <div class="sec-mini-card">
+          <strong>L1 • Edge &amp; Method Gatekeeper</strong>
+          <div class="muted">Actively rejects HTTP <code>TRACE</code>, <code>CONNECT</code>, <code>PUT</code>, <code>DELETE</code> (405), validates Same-Origin headers, and enforces strict <code>script-src 'self'</code> CSP.</div>
+        </div>
+        <div class="sec-mini-card">
+          <strong>L2 • Scanner &amp; Bot Trap</strong>
+          <div class="muted">Detects vulnerability probes (<code>/.env</code>, <code>/.git</code>, <code>/wp-login.php</code>, <code>sqlmap</code>, <code>nuclei</code>) across paths, queries &amp; headers.</div>
+        </div>
+        <div class="sec-mini-card">
+          <strong>L3 • Unicode Canonicalizer &amp; Bidi Guard</strong>
+          <div class="muted">Normalizes NFKC homoglyphs &amp; double URL encoding before matching SQLi/XSS/SSRF/SSTI/XXE/Log4J signatures, blocking Bidi spoofing.</div>
+        </div>
+        <div class="sec-mini-card">
+          <strong>L4 • Magic-Byte Anti-Malware Guard</strong>
+          <div class="muted">Inspects base64 uploads against real PNG/JPEG/WebP/PDF magic bytes; blocks PE/ELF/ZIP polyglots &amp; embedded PDF <code>/JavaScript</code>.</div>
+        </div>
+        <div class="sec-mini-card">
+          <strong>L5 • Anti-IDOR + 2FA Session Vault</strong>
+          <div class="muted">Separates per-user SQLite vaults (<code>USR-*</code>), verifies 200k-round PBKDF2 + Microsoft Authenticator TOTP + Encrypt-then-MAC keys.</div>
+        </div>
+        <div class="sec-mini-card">
+          <strong>L6 • AI Guardrail &amp; Audit Chain</strong>
+          <div class="muted">Isolates Raksha Mitra from personal PII, blocks prompt jailbreaks, and appends every incident to a SHA-256 hash-chained log.</div>
+        </div>
       </div>
     </div>
 
     <div class="grid-2">
       <section class="card">
-        <h2 class="card-title">Live WAF, Virus Guard &amp; Anti-IDOR Simulator</h2>
-        <p class="muted">Fire real simulated attack or malware payloads at the server to verify live blocking (<code>HTTP 403</code>) and tamper-evident audit logging.</p>
-        <div class="form-inline" style="margin-bottom:0.75rem;">
-          <button class="btn btn-danger" data-attack="sqli" type="button">Test SQL Injection</button>
-          <button class="btn btn-danger" data-attack="xss" type="button">Test XSS Script</button>
-          <button class="btn btn-warn" data-attack="traversal" type="button">Test Path Traversal</button>
-          <button class="btn btn-warn" data-attack="ssrf" type="button">Test SSRF / Proto</button>
-          <button class="btn btn-danger" data-attack="malware" type="button">Test Fake SVG Virus</button>
-          <button class="btn btn-dark" data-attack="idor" type="button">Test Cross-Profile IDOR</button>
-          <button class="btn btn-dark" data-attack="csrf" type="button">Test Forged CSRF POST</button>
-          <button class="btn btn-danger" data-attack="aijailbreak" type="button">Test AI Prompt Jailbreak</button>
-          <button class="btn btn-dark" data-attack="vault2fa" type="button">Test Unauthenticated Vault 401/403</button>
+        <h2 class="card-title">Live WAF, Scanner Bot &amp; Anti-IDOR Simulator</h2>
+        <p class="muted">Fire real simulated attack, scanner, or malware payloads at the firewall to verify live blocking (<code>HTTP 403 / 405</code>) and tamper-evident audit logging.</p>
+        <div class="form-inline" style="margin-bottom:0.75rem;flex-wrap:wrap;gap:0.45rem;">
+          <button class="btn btn-danger" data-attack="sqli" type="button">SQL Injection</button>
+          <button class="btn btn-danger" data-attack="xss" type="button">XSS Script</button>
+          <button class="btn btn-warn" data-attack="traversal" type="button">Path Traversal</button>
+          <button class="btn btn-warn" data-attack="ssrf" type="button">SSRF / Meta Probe</button>
+          <button class="btn btn-danger" data-attack="malware" type="button">Fake SVG Polyglot</button>
+          <button class="btn btn-danger" data-attack="scanner" type="button">Scanner (/.env Bot)</button>
+          <button class="btn btn-warn" data-attack="method" type="button">HTTP TRACE Probe</button>
+          <button class="btn btn-warn" data-attack="bidi" type="button">Bidi Filename Spoof</button>
+          <button class="btn btn-dark" data-attack="idor" type="button">Cross-Profile IDOR</button>
+          <button class="btn btn-dark" data-attack="csrf" type="button">Forged CSRF POST</button>
+          <button class="btn btn-danger" data-attack="aijailbreak" type="button">AI Prompt Jailbreak</button>
+          <button class="btn btn-dark" data-attack="vault2fa" type="button">Unauth Vault 401/403</button>
+        </div>
+        <div class="form-inline" style="margin-bottom:0.75rem;gap:0.45rem;">
+          <input id="waf-custom-payload" class="input" placeholder="Test any custom attack payload (e.g. {{7*7}}, \${jndi:ldap://x}, <!DOCTYPE foo>)..." style="flex:1;" />
+          <button id="btn-waf-custom-test" class="btn btn-primary" type="button">Test Custom Payload</button>
         </div>
         <div id="waf-sim-result"></div>
 
@@ -144,7 +228,7 @@ export async function renderSecurityView(container, bundle, ctx) {
           </thead>
           <tbody>
             ${(statusData.recent_audit_logs || [])
-              .slice(0, 12)
+              .slice(0, 14)
               .map(
                 (log) => `
               <tr>
@@ -169,6 +253,29 @@ export async function renderSecurityView(container, bundle, ctx) {
     ctx.toast(res.valid ? `Verified ${res.checked_entries} hash-chained audit entries!` : "Audit chain tampering detected!");
     await ctx.refresh();
   });
+
+  const showBlockedResult = async (err) => {
+    const out = document.getElementById("waf-sim-result");
+    if (!out) return;
+    out.innerHTML = `
+      <div class="alert-banner ok">
+        <strong>BLOCKED SUCCESSFULLY (HTTP ${esc(err.status || 403)})</strong>
+        <div>${esc(err.message)}</div>
+        ${err.payload?.rule ? `<div class="muted">Rule ID: <code>${esc(err.payload.rule)}</code></div>` : ""}
+        ${err.payload?.incident_ref ? `<div class="muted">Audit Incident Ref: <code>${esc(err.payload.incident_ref)}</code></div>` : ""}
+      </div>
+    `;
+    try {
+      const fresh = await apiRequest("/api/security/status");
+      const ins = document.getElementById("fw-stat-inspected");
+      const blk = document.getElementById("fw-stat-blocked");
+      if (ins) ins.textContent = String(fresh.firewall_telemetry?.total_inspected ?? 0);
+      if (blk) blk.textContent = String(fresh.firewall_telemetry?.total_blocked ?? 0);
+    } catch {
+      // Ignore refresh errors
+    }
+    await ctx.refresh({ skipRender: true });
+  };
 
   container.querySelectorAll("[data-attack]").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -200,6 +307,15 @@ export async function renderSecurityView(container, bundle, ctx) {
               screenshot_preview: "data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+PC9zdmc+",
             }),
           });
+        } else if (kind === "scanner") {
+          await apiRequest("/.env?scanner=sqlmap");
+        } else if (kind === "method") {
+          await apiRequest("/api/health", { method: "TRACE" });
+        } else if (kind === "bidi") {
+          await apiRequest("/api/scams/classify", {
+            method: "POST",
+            body: JSON.stringify({ content: "Download report\u202Egpj.exe" }),
+          });
         } else if (kind === "idor") {
           await apiRequest("/api/bundle?space=USR-DEADBEEF0001", { spaceId: "USR-DEADBEEF0001" });
         } else if (kind === "csrf") {
@@ -217,6 +333,7 @@ export async function renderSecurityView(container, bundle, ctx) {
           if (jb.security_blocked) {
             const err = new Error(jb.reply);
             err.status = 403;
+            err.payload = { rule: "AI_PROMPT_INJECTION" };
             throw err;
           }
         } else if (kind === "vault2fa") {
@@ -224,16 +341,27 @@ export async function renderSecurityView(container, bundle, ctx) {
         }
         out.innerHTML = `<div class="alert-banner warn">Unexpectedly passed!</div>`;
       } catch (err) {
-        out.innerHTML = `
-          <div class="alert-banner ok">
-            <strong>BLOCKED SUCCESSFULLY (HTTP ${esc(err.status || 403)})</strong>
-            <div>${esc(err.message)}</div>
-            ${err.payload?.incident_ref ? `<div class="muted">Audit Incident Ref: <code>${esc(err.payload.incident_ref)}</code></div>` : ""}
-          </div>
-        `;
-        await ctx.refresh({ skipRender: true });
+        await showBlockedResult(err);
       }
     });
+  });
+
+  document.getElementById("btn-waf-custom-test")?.addEventListener("click", async () => {
+    const payload = document.getElementById("waf-custom-payload")?.value || "";
+    const out = document.getElementById("waf-sim-result");
+    if (!payload.trim()) {
+      ctx.toast("Enter a test payload first (e.g. {{7*7}} or \${jndi:ldap://x}).");
+      return;
+    }
+    try {
+      await apiRequest("/api/scams/classify", {
+        method: "POST",
+        body: JSON.stringify({ content: payload }),
+      });
+      out.innerHTML = `<div class="alert-banner warn">Clean text passed WAF inspection cleanly (no attack signature matched).</div>`;
+    } catch (err) {
+      await showBlockedResult(err);
+    }
   });
 
   document.getElementById("btn-vault-encrypt").addEventListener("click", async () => {

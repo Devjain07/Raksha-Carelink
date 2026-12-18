@@ -1408,6 +1408,129 @@ class RakshaCareLinkSecurityAndApiTests(unittest.TestCase):
         st_after_lk, _ = u_req("/api/vault/documents")
         self.assertEqual(st_after_lk, 403)
 
+    def test_private_profile_auto_2fa_qr_and_enterprise_firewall_rules(self) -> None:
+        import time as _time
+
+        tmp = tempfile.TemporaryDirectory()
+        srv = create_server(
+            host="127.0.0.1",
+            port=0,
+            db_path=Path(tmp.name) / "enterprise_fw.db",
+            public_dir=PUBLIC_DIR,
+            quarantine_threshold=25,
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            def client_call() -> tuple[urllib.request.OpenerDirector, str]:
+                cj = http.cookiejar.CookieJar()
+                op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+                with op.open(f"http://127.0.0.1:{srv.server_port}/api/security/csrf", timeout=5) as r:
+                    tok = json.loads(r.read().decode("utf-8"))["csrf_token"]
+                return op, tok
+
+            def do_req(op: urllib.request.OpenerDirector, tok: str, path: str, method: str = "GET", payload: object | None = None) -> tuple[int, dict[str, Any]]:
+                hdrs: dict[str, str] = {}
+                data = None
+                if payload is not None:
+                    data = json.dumps(payload).encode("utf-8")
+                    hdrs["Content-Type"] = "application/json"
+                if method in ("POST", "PATCH", "PUT", "DELETE"):
+                    hdrs["X-CSRF-Token"] = tok
+                req = urllib.request.Request(f"http://127.0.0.1:{srv.server_port}{path}", data=data, headers=hdrs, method=method)
+                try:
+                    with op.open(req, timeout=5) as resp:
+                        raw = resp.read()
+                        return resp.status, (json.loads(raw.decode("utf-8")) if raw else {})
+                except urllib.error.HTTPError as err:
+                    raw = err.read()
+                    err.close()
+                    return err.code, (json.loads(raw.decode("utf-8")) if raw else {})
+
+            # 1. Registration automatically provisions pending Microsoft Authenticator 2FA QR + manual key
+            op_owner, tok_owner = client_call()
+            st, reg = do_req(
+                op_owner,
+                tok_owner,
+                "/api/auth/register",
+                "POST",
+                {"username": "kavita.p", "password": "KavitaSecure2026!", "full_name": "Kavita Patel", "blood_group": "O+"},
+            )
+            self.assertEqual(st, 201)
+            self.assertIn("totp_setup", reg)
+            self.assertIn("<svg", reg["totp_setup"]["qr_svg"])
+            self.assertIn("otpauth://totp/RakshaCareLink:kavita.p", reg["totp_setup"]["otpauth_uri"])
+            secret = reg["totp_setup"]["secret_manual"]
+            space_id = reg["user"]["space_id"]
+
+            # Confirm 2FA right after registration without needing a second password prompt
+            code_confirm = compute_totp(secret, for_time=int(_time.time()) - 30)
+            st_c, conf = do_req(op_owner, tok_owner, "/api/auth/2fa/confirm", "POST", {"totp_code": code_confirm})
+            self.assertEqual(st_c, 200)
+            self.assertTrue(conf["user"]["totp_enabled"])
+
+            # Another person who steals the password cannot complete login or view Kavita's profile without Authenticator 2FA
+            op_other, tok_other = client_call()
+            st_l, l1 = do_req(op_other, tok_other, "/api/auth/login", "POST", {"username": "kavita.p", "password": "KavitaSecure2026!"})
+            self.assertEqual(st_l, 200)
+            self.assertFalse(l1["authenticated"])
+            self.assertTrue(l1["requires_2fa"])
+            st_b, _ = do_req(op_other, tok_other, f"/api/bundle?space={space_id}")
+            self.assertEqual(st_b, 403)
+            st_bad2fa, _ = do_req(
+                op_other,
+                tok_other,
+                "/api/auth/login-2fa",
+                "POST",
+                {"pre_auth_token": l1["pre_auth_token"], "totp_code": "000000"},
+            )
+            self.assertEqual(st_bad2fa, 403)
+
+            # Owner logs in with valid Microsoft Authenticator TOTP
+            code_login = compute_totp(secret, for_time=int(_time.time()) + 30)
+            st_ok2fa, l2 = do_req(
+                op_other,
+                tok_other,
+                "/api/auth/login-2fa",
+                "POST",
+                {"pre_auth_token": l1["pre_auth_token"], "totp_code": code_login},
+            )
+            self.assertEqual(st_ok2fa, 200)
+            self.assertTrue(l2["authenticated"])
+            self.assertEqual(l2["user"]["space_id"], space_id)
+
+            # 2. Enterprise Firewall checks: Scanner bot probes, Unicode Bidi spoofing, HTTP Method Abuse, live telemetry
+            op_fw, tok_fw = client_call()
+            st_env, r_env = do_req(op_fw, tok_fw, "/.env")
+            self.assertEqual(st_env, 403)
+            self.assertEqual(r_env.get("rule"), "SCANNER_BOT_PROBE")
+
+            st_sqlmap, r_sqlmap = do_req(op_fw, tok_fw, "/api/scams/blocklist?ua=sqlmap")
+            self.assertEqual(st_sqlmap, 403)
+            self.assertEqual(r_sqlmap.get("rule"), "SCANNER_BOT_PROBE")
+
+            st_bidi, r_bidi = do_req(op_fw, tok_fw, "/api/scams/classify", "POST", {"content": "invoice\u202Egpj.exe"})
+            self.assertEqual(st_bidi, 403)
+            self.assertEqual(r_bidi.get("rule"), "UNICODE_BIDI_SMUGGLING")
+
+            for bad_method in ("TRACE", "PUT", "DELETE"):
+                st_m, r_m = do_req(op_fw, tok_fw, "/api/health", bad_method)
+                self.assertEqual(st_m, 405)
+                self.assertEqual(r_m.get("rule"), "HTTP_METHOD_BLOCKED")
+
+            st_stat, stat = do_req(op_fw, tok_fw, "/api/security/status")
+            self.assertEqual(st_stat, 200)
+            telem = stat["firewall_telemetry"]
+            self.assertGreaterEqual(telem["total_blocked"], 6)
+            self.assertGreaterEqual(telem["blocked_by_category"].get("SCANNER_BOT_PROBE", 0), 2)
+            self.assertEqual(telem["blocked_by_category"].get("UNICODE_BIDI_SMUGGLING"), 1)
+            self.assertEqual(telem["blocked_by_category"].get("HTTP_METHOD_BLOCKED"), 3)
+            self.assertIn("active_quarantines", stat["rate_limiter"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            tmp.cleanup()
+
 
 class VercelServerlessConfigTests(unittest.TestCase):
     def test_vercel_json_and_bare_serverless_handler(self) -> None:
