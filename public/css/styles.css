@@ -652,6 +652,113 @@ body.high-contrast .site-header { background: #111827; }
   padding: 1.5rem 1rem 3rem;
 }
 
+.assistant-fab {
+  position: fixed;
+  right: 1.25rem;
+  bottom: 1.25rem;
+  z-index: 85;
+  border: none;
+  border-radius: 999px;
+  padding: 0.85rem 1.25rem;
+  font-weight: 900;
+  font-size: 0.94rem;
+  color: #ffffff;
+  background: linear-gradient(135deg, #1e3a8a, #0f766e);
+  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.28);
+  cursor: pointer;
+}
+
+.assistant-fab:hover { transform: translateY(-2px); }
+
+@media (max-width: 768px) {
+  .assistant-fab { bottom: 4.85rem; right: 0.9rem; padding: 0.72rem 1rem; font-size: 0.84rem; }
+}
+
+.assistant-card {
+  background: var(--surface);
+  color: var(--text);
+  border-radius: 22px;
+  max-width: 760px;
+  width: 100%;
+  height: min(86vh, 720px);
+  display: flex;
+  flex-direction: column;
+  padding: 1.15rem;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.35);
+}
+
+.assistant-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 0.75rem;
+  padding-bottom: 0.65rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.assistant-voice-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.55rem 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.assistant-quick-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  padding: 0.55rem 0;
+}
+
+.assistant-messages {
+  flex: 1;
+  overflow-y: auto;
+  padding: 0.5rem 0.25rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.asst-msg { display: flex; }
+.asst-user { justify-content: flex-end; }
+.asst-bot { justify-content: flex-start; }
+
+.asst-bubble {
+  max-width: 88%;
+  border-radius: 16px;
+  padding: 0.75rem 0.95rem;
+  font-size: 0.92rem;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+}
+
+.asst-user .asst-bubble {
+  background: var(--primary);
+  color: #ffffff;
+  border-color: var(--primary);
+}
+
+.asst-chips-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-top: 0.45rem;
+}
+
+.asst-citations {
+  margin-top: 0.45rem;
+  font-size: 0.8rem;
+}
+
+.assistant-input-row {
+  display: flex;
+  gap: 0.5rem;
+  padding-top: 0.65rem;
+  border-top: 1px solid var(--border);
+}
+
 @media print {
   .no-print { display: none !important; }
   body { background: #fff; }

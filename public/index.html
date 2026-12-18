@@ -33,6 +33,7 @@
         <button id="btn-font" class="chip-btn" type="button">A+</button>
         <button id="btn-contrast" class="chip-btn" type="button">Contrast</button>
         <button id="btn-read" class="chip-btn" type="button">Read Aloud</button>
+        <button id="btn-assistant" class="chip-btn accent" type="button" title="Open Raksha Mitra Virtual Assistant">Ask Raksha AI</button>
         <button id="btn-customize" class="chip-btn" type="button">Patient Setup</button>
       </div>
     </div>
@@ -140,6 +141,58 @@
       <div class="form-inline" style="justify-content:space-between;margin-top:1rem;">
         <button id="btn-demo-ws" class="btn btn-outline" type="button">Switch Back to DEMO-INDIA</button>
         <button id="btn-close-ws" class="btn btn-dark" type="button">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Floating Virtual Assistant Trigger -->
+  <button id="btn-assistant-fab" class="assistant-fab no-print" type="button" aria-label="Open Raksha Mitra Virtual Assistant">
+    Ask Raksha Mitra AI
+  </button>
+
+  <!-- Raksha Mitra Virtual Assistant Drawer -->
+  <div id="assistant-drawer" class="modal-backdrop hidden no-print" role="dialog" aria-modal="true" aria-labelledby="asst-title">
+    <div class="assistant-card">
+      <div class="assistant-header">
+        <div>
+          <span class="badge badge-info">APP ACTIONS • LIVE WEB KNOWLEDGE • NATURAL VOICE</span>
+          <h2 id="asst-title" style="margin:0.25rem 0 0;font-size:1.25rem;">Raksha Mitra — Smart Virtual Assistant</h2>
+        </div>
+        <button id="btn-close-assistant" class="btn btn-outline" type="button">Close</button>
+      </div>
+
+      <div class="assistant-voice-bar">
+        <label class="form-inline" style="font-size:0.82rem;font-weight:700;cursor:pointer;">
+          <input id="asst-auto-speak" type="checkbox" checked /> Speak Replies
+        </label>
+        <label class="form-inline" style="font-size:0.82rem;font-weight:700;cursor:pointer;">
+          <input id="asst-web-toggle" type="checkbox" checked /> Internet Knowledge
+        </label>
+        <select id="asst-voice-select" class="select" style="width:auto;min-width:160px;padding:0.35rem 0.6rem;font-size:0.8rem;" aria-label="Select Natural Read Aloud Voice"></select>
+        <select id="asst-rate-select" class="select" style="width:auto;padding:0.35rem 0.55rem;font-size:0.8rem;" aria-label="Speech Speed">
+          <option value="0.88">0.88x Slow/Clear</option>
+          <option value="0.98" selected>0.98x Natural</option>
+          <option value="1.12">1.12x Brisk</option>
+        </select>
+        <button id="asst-test-voice" class="chip-btn" type="button">Test Voice</button>
+      </div>
+
+      <div class="assistant-quick-row">
+        <button class="chip-btn" data-asst-prompt="Summarize my full workspace status" type="button">Summarize Status</button>
+        <button class="chip-btn" data-asst-prompt="What can you do? Show all features" type="button">All Features</button>
+        <button class="chip-btn" data-asst-prompt="Check scam: Dial *401*9876543210# immediately for KYC" type="button">Scan *401* Scam</button>
+        <button class="chip-btn" data-asst-prompt="Find best hospital for Cardiology blood B+" type="button">Best Hospital</button>
+        <button class="chip-btn" data-asst-prompt="Verify SHA-256 audit chain" type="button">Verify Audit</button>
+        <button class="chip-btn" data-asst-prompt="What is Digital Arrest?" type="button">Web: Digital Arrest</button>
+        <button class="chip-btn" data-asst-prompt="What is Clopidogrel?" type="button">Web: Clopidogrel</button>
+      </div>
+
+      <div id="asst-messages" class="assistant-messages"></div>
+
+      <div class="assistant-input-row">
+        <button id="asst-mic" class="btn btn-outline" type="button" title="Speak Command or Question">Mic</button>
+        <input id="asst-input" class="input" style="flex:1;" placeholder="Ask anything or give a command (e.g. 'Send silent SOS', 'Log vitals 130/82', 'What is ABHA?')..." />
+        <button id="asst-send" class="btn btn-primary" type="button">Send</button>
       </div>
     </div>
   </div>

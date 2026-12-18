@@ -1288,6 +1288,26 @@ export function handleStandaloneRequest(path, method = "GET", bodyObj = null, sp
     return { valid: true, checked_entries: st.audit_logs.length };
   }
 
+  if (method === "GET" && pathname === "/api/assistant/capabilities") {
+    return {
+      name: "Raksha Mitra",
+      modes: ["App Action Executor", "Full Feature Expert", "Offline Knowledge Fallback", "Natural Voice Ready"],
+      sample_commands: [
+        "Summarize my full workspace status",
+        "Check if this SMS is a scam: Dial *401*9876543210# for KYC",
+        "Audit UPI upi://pay?pa=sbi-refund@ybl&am=25000&tn=Verify%201",
+        "Send silent SOS right now",
+        "Arm 15 minute safety check-in timer",
+        "Log vitals BP 134/82 SpO2 97 sugar 120",
+        "Switch to Hindi and read page aloud",
+      ],
+    };
+  }
+
+  if (method === "POST" && pathname === "/api/assistant/chat") {
+    return handleStandaloneAssistant(String(bodyObj?.message || ""), st, spaceId);
+  }
+
   if (method === "POST" && pathname === "/api/demo/reset") {
     const clean = defaultState();
     saveState(clean, spaceId);
@@ -1295,4 +1315,139 @@ export function handleStandaloneRequest(path, method = "GET", bodyObj = null, sp
   }
 
   return { ok: true };
+}
+
+const CLIENT_FEATURE_GUIDE = [
+  { mode: "home", title: "Home Dashboard & Helplines", kw: ["home", "helpline", "112", "108", "14567", "accessibility", "hindi", "contrast", "font"], desc: "1-tap 112/108/1930/14567/181/1098 helplines, closed-loop referral metrics, compliance ring, EN/Hindi toggle, A+ font, High Contrast, natural Read Aloud, and Private Family Spaces." },
+  { mode: "monitor", title: "Live Multi-Phone Monitor", kw: ["monitor", "telemetry", "heartbeat", "battery", "gps", "beacon", "sync", "redis"], desc: "5s real-time telemetry stream (battery, GPS, 4G/WiFi), 30s Auto-Beacon, alert chimes, Duress Coercion banners, Dead-Man timer radar, and Upstash Redis sync." },
+  { mode: "raksha", title: "Raksha Scam Shield & Offline SOS", kw: ["scam", "sos", "duress", "pin", "dead-man", "timer", "upi", "ussd", "401", "apk", "blocklist", "1930", "siren", "cover", "first aid"], desc: "3-tier Scam Classifier (RKS-* + SHA-256 seals + 24h Safe-Hold), UPI QR Auditor, Caller/USSD (*401*)/Anti-APK Guard, Quarantine Blocklist, 5s & Silent SOS, Safe-PIN + Duress Trap PIN, Dead-Man Check-In Timer, Golden-Hour 1930 checklist, Scam Quiz, and Offline First-Aid." },
+  { mode: "referral", title: "Clinic → Hospital SBAR & 108 Beds", kw: ["referral", "sbar", "mews", "hospital", "bed", "108", "ambulance", "maternal", "emoc", "nack", "sms token"], desc: "Rural PHC SBAR referrals (RCL-*), MEWS scoring, Maternal-Trauma 35% reserve & pre-eclampsia alerts, Smart Hospital Recommender, 30m bed lock + 108 dispatch, offline SMS tokens & QR, and No-Refusal ACK/NACK accountability." },
+  { mode: "recovery", title: "Home Recovery & Caregiver Tiers", kw: ["recovery", "discharge", "med", "dose", "adherence", "vitals", "tier", "rbac"], desc: "Editable discharge card scanner (Added/Changed/Stopped), adherence traffic light (GREEN/YELLOW/RED), BP/SpO2/sugar trends, and Tier 1/2/3 caregiver RBAC." },
+  { mode: "emergency", title: "Offline ICE & HL7 FHIR R4", kw: ["ice", "fhir", "abha", "medical id", "ehr", "allergy", "qr"], desc: "Printable Offline Emergency Medical ID with ABHA ID, blood group, allergies, ICE QR, and live HL7 FHIR R4 JSON export." },
+  { mode: "security", title: "OWASP WAF & AES-256 Vault", kw: ["waf", "csrf", "csp", "audit", "chain", "vault", "aes", "owasp", "security"], desc: "OWASP WAF (SQLi/XSS/Traversal/CMD), HMAC-SHA256 CSRF guard, rate limiting, strict CSP/HSTS, tamper-evident SHA-256 audit chain, and PBKDF2 + AES-256-GCM Zero-Knowledge Vault." },
+];
+
+function handleStandaloneAssistant(rawMsg, st, spaceId) {
+  const raw = rawMsg.trim();
+  const low = raw.toLowerCase();
+  const actions = [];
+  const executed = [];
+  let refreshNeeded = false;
+  const out = (reply, data = {}) => ({ reply, actions, executed, citations: [], refresh_needed: refreshNeeded, data });
+
+  if (/\b(switch|change|set|translate|speak)\b.*\bhindi\b/.test(low)) {
+    actions.push({ type: "set_lang", lang: "hi" });
+    executed.push("Switched language to Hindi");
+    return out("Switched RakshaCareLink to Hindi mode.");
+  }
+  if (/\b(switch|change|set)\b.*\benglish\b/.test(low)) {
+    actions.push({ type: "set_lang", lang: "en" });
+    executed.push("Switched language to English");
+    return out("Switched RakshaCareLink to English mode.");
+  }
+  if (/\b(larger|bigger|increase|xl)\b.*\b(font|text|size)\b|\ba\+\b/.test(low)) {
+    actions.push({ type: "set_font", xl: true });
+    executed.push("Enabled XL Font");
+    return out("Enabled extra-large readable text.");
+  }
+  if (/\b(high contrast|contrast mode)\b/.test(low)) {
+    const enable = !/\b(off|disable)\b/.test(low);
+    actions.push({ type: "set_contrast", enable });
+    executed.push(`${enable ? "Enabled" : "Disabled"} High Contrast`);
+    return out(`High Contrast mode is now ${enable ? "ON" : "OFF"}.`);
+  }
+  if (/\b(stop reading|stop voice|mute voice)\b/.test(low)) {
+    actions.push({ type: "stop_reading" });
+    executed.push("Stopped Read Aloud");
+    return out("Stopped Read Aloud playback.");
+  }
+  if (/\b(read aloud|read this page|read screen|speak summary)\b/.test(low)) {
+    actions.push({ type: "read_aloud" });
+    executed.push("Started Natural Read Aloud");
+    return out("Reading the active workspace aloud now.");
+  }
+  if (/\b(open|edit|show)\b.*\b(patient setup|profile)\b/.test(low)) {
+    actions.push({ type: "open_profile" });
+    executed.push("Opened Patient Setup");
+    return out("Opened your Patient Profile modal.");
+  }
+
+  const isQ = /^(what|how|why|when|explain|tell me about|does)\b/.test(low);
+  if (!isQ && /\b(silent sos|covert sos|quiet sos)\b/.test(low)) {
+    const sos = handleStandaloneRequest("/api/sos", "POST", { silent_mode: true, trigger_source: "Raksha Mitra Silent SOS" }, spaceId);
+    refreshNeeded = true;
+    actions.push({ type: "navigate", mode: "raksha" });
+    executed.push(`Dispatched Silent SOS (${sos.sos_ref})`);
+    return out(`Silent Covert SOS (${sos.sos_ref}) activated! SMS ready: ${sos.sms_payload}`, sos);
+  }
+  if (!isQ && /\b(trigger sos|send sos|emergency sos|activate sos)\b/.test(low)) {
+    actions.push({ type: "open_sos_countdown" });
+    executed.push("Opened 5-Second SOS Countdown");
+    return out("Opened the 5-second Emergency SOS countdown.");
+  }
+  if (!isQ && /\b(resolve|clear|cancel|close|mark)\b.*\bsos\b/.test(low)) {
+    const active = (st.sos_events || []).find((s) => s.active);
+    if (!active) return out("There is no active SOS alert to resolve.");
+    const pinM = raw.match(/\bpin\s*(?:is|=|:)?\s*(\d{4,8})\b/i);
+    const res = handleStandaloneRequest("/api/sos/resolve", "POST", { id: active.id, pin: pinM ? pinM[1] : "" }, spaceId);
+    refreshNeeded = true;
+    executed.push("Processed SOS resolution");
+    if (res.duress_silent) {
+      actions.push({ type: "mask_sos", sos_id: active.id });
+      return out("SOS cleared safely on this screen.");
+    }
+    return out("Active SOS alert marked safe and resolved cleanly.");
+  }
+  if (!isQ && /\b(arm|start|set)\b.*\b(timer|check-?in|dead-?man|watch)\b/.test(low)) {
+    const ms = low.match(/(\d+)\s*(?:sec|second)/);
+    const mm = low.match(/(\d+)\s*(?:min|minute)/);
+    const dur = ms ? Number(ms[1]) : (mm ? Number(mm[1]) * 60 : 300);
+    const ck = handleStandaloneRequest("/api/sos/checkin-timer", "POST", { label: "Raksha Mitra Watch", duration_seconds: dur }, spaceId);
+    refreshNeeded = true;
+    actions.push({ type: "navigate", mode: "raksha" });
+    executed.push(`Armed Dead-Man Timer (${dur}s)`);
+    return out(`Armed Dead-Man Safety Timer for ${dur} seconds.`, ck);
+  }
+  if (!isQ && (low.includes("upi://") || /\b(audit|check|inspect)\b.*\bupi\b/.test(low))) {
+    const m = raw.match(/(upi:\/\/pay\?[^\s]+|\b[a-z0-9._-]{2,}@[a-z0-9]{2,}\b)/i);
+    const res = handleStandaloneRequest("/api/scams/inspect-upi", "POST", { upi_input: m ? m[1] : raw, context: raw }, spaceId);
+    actions.push({ type: "navigate", mode: "raksha" });
+    executed.push(`Audited UPI (${res.verdict} ${res.risk_score}/100)`);
+    return out(`UPI Audit: ${res.verdict.toUpperCase()} (${res.risk_score}/100). ${res.plain_explanation}`, res);
+  }
+  if (!isQ && (/\b(check|scan|classify|verify)\b.*\b(scam|sms|message|link|url|whatsapp)\b/.test(low) || /https?:\/\/[^\s]+/i.test(raw))) {
+    const res = handleStandaloneRequest("/api/scams/classify", "POST", { input_type: "Assistant Scan", content: raw }, spaceId);
+    refreshNeeded = true;
+    actions.push({ type: "navigate", mode: "raksha" });
+    executed.push(`Scanned -> ${res.case_id} (${res.verdict})`);
+    return out(`Case ${res.case_id}: ${res.verdict.toUpperCase()} (${res.risk_score}/100). ${res.plain_explanation}`, res);
+  }
+  if (!isQ && /\b(log|record|save)\b.*\b(vitals|bp|blood pressure|spo2|sugar)\b/.test(low)) {
+    const bp = raw.match(/\b(\d{2,3})\s*\/\s*(\d{2,3})\b/);
+    const res = handleStandaloneRequest("/api/recovery/vitals", "POST", { systolic: bp ? Number(bp[1]) : 128, diastolic: bp ? Number(bp[2]) : 82, spo2: 97, sugar: 120 }, spaceId);
+    refreshNeeded = true;
+    actions.push({ type: "navigate", mode: "recovery" });
+    executed.push(`Logged vitals (${res.escalation_zone})`);
+    return out(`Saved recovery vitals (Zone: ${res.escalation_zone}).`, res);
+  }
+
+  for (const f of CLIENT_FEATURE_GUIDE) {
+    if (/\b(open|go to|show|navigate)\b/.test(low) && f.kw.some((k) => low.includes(k))) {
+      actions.push({ type: "navigate", mode: f.mode });
+      executed.push(`Opened ${f.title}`);
+      return out(`Opened ${f.title}. ${f.desc}`);
+    }
+  }
+  if (/\b(status|summary|overview|brief me)\b/.test(low)) {
+    const activeSos = (st.sos_events || []).filter((s) => s.active).length;
+    return out(`Workspace ${spaceId} (${st.profile.full_name}, Blood ${st.profile.blood_group}): ${activeSos} active SOS, ${st.scam_scans.length} scam scans, ${st.referrals.length} referrals, ${st.threat_blocklist?.length || 0} blocked threats.`);
+  }
+  if (/\b(what can you do|all features|help|capabilities|features)\b/.test(low)) {
+    return out(`Raksha Mitra offline assistant supports all app actions and features:\n\n${CLIENT_FEATURE_GUIDE.map((f) => `• ${f.title}: ${f.desc}`).join("\n")}`);
+  }
+  const matched = CLIENT_FEATURE_GUIDE.filter((f) => f.kw.some((k) => low.includes(k)));
+  if (matched.length) {
+    return out(matched.map((m) => `[${m.title}] ${m.desc}`).join("\n\n"));
+  }
+  return out("I am Raksha Mitra (Offline Mode). Ask me to check a scam, audit a UPI link, send silent SOS, arm a safety timer, log vitals, switch to Hindi, read aloud, or explain any feature.");
 }

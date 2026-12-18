@@ -10,6 +10,7 @@ import {
   onRealtimeBroadcast,
   setCurrentSpaceId,
 } from "./api.js";
+import { initAssistantWidget } from "./assistant_view.js";
 import { renderEmergencyView } from "./emergency_view.js";
 import { renderHomeView } from "./home_view.js";
 import { renderMonitorView, sendLiveDevicePing } from "./monitor_view.js";
@@ -17,7 +18,13 @@ import { renderRakshaView } from "./raksha_view.js";
 import { renderRecoveryView } from "./recovery_view.js";
 import { renderReferralView } from "./referral_view.js";
 import { renderSecurityView } from "./security_view.js";
-import { speakText } from "./voice.js";
+import {
+  buildWorkspaceSpeechBrief,
+  isSpeaking,
+  onSpeechStateChange,
+  speakText,
+  stopSpeaking,
+} from "./voice.js";
 
 const root = document.getElementById("app-root");
 const netBadge = document.getElementById("net-badge");
@@ -473,41 +480,78 @@ function setupControls() {
     btnLang.textContent = currentLang === "hi" ? "हिन्दी Active" : "EN / हिन्दी";
     btnLang.classList.toggle("active", currentLang === "hi");
   };
-  syncLang();
-  btnLang.addEventListener("click", () => {
-    currentLang = currentLang === "en" ? "hi" : "en";
+  const setLang = (lang) => {
+    currentLang = lang === "hi" ? "hi" : "en";
     localStorage.setItem("rc_lang", currentLang);
     syncLang();
     renderCurrentView();
-  });
+  };
+  syncLang();
+  btnLang.addEventListener("click", () => setLang(currentLang === "en" ? "hi" : "en"));
 
   const btnFont = document.getElementById("btn-font");
-  btnFont.addEventListener("click", () => {
-    document.body.classList.toggle("font-xl");
-    btnFont.classList.toggle("active");
-    localStorage.setItem("rc_font", document.body.classList.contains("font-xl") ? "1" : "0");
-  });
-  if (localStorage.getItem("rc_font") === "1") {
-    document.body.classList.add("font-xl");
-    btnFont.classList.add("active");
-  }
+  const setFontXl = (enable) => {
+    document.body.classList.toggle("font-xl", Boolean(enable));
+    btnFont.classList.toggle("active", Boolean(enable));
+    localStorage.setItem("rc_font", enable ? "1" : "0");
+  };
+  btnFont.addEventListener("click", () => setFontXl(!document.body.classList.contains("font-xl")));
+  if (localStorage.getItem("rc_font") === "1") setFontXl(true);
 
   const btnContrast = document.getElementById("btn-contrast");
-  btnContrast.addEventListener("click", () => {
-    document.body.classList.toggle("high-contrast");
-    btnContrast.classList.toggle("active");
-    localStorage.setItem("rc_contrast", document.body.classList.contains("high-contrast") ? "1" : "0");
-  });
-  if (localStorage.getItem("rc_contrast") === "1") {
-    document.body.classList.add("high-contrast");
-    btnContrast.classList.add("active");
-  }
+  const setContrast = (enable) => {
+    document.body.classList.toggle("high-contrast", Boolean(enable));
+    btnContrast.classList.toggle("active", Boolean(enable));
+    localStorage.setItem("rc_contrast", enable ? "1" : "0");
+  };
+  btnContrast.addEventListener("click", () => setContrast(!document.body.classList.contains("high-contrast")));
+  if (localStorage.getItem("rc_contrast") === "1") setContrast(true);
 
-  document.getElementById("btn-read").addEventListener("click", () => {
-    const p = currentBundle?.profile;
-    if (!p) return;
-    speakText(`RakshaCareLink workspace for ${p.full_name}. Blood group ${p.blood_group}. Use Raksha Scam and SOS to check suspicious messages or call 112, or open Clinic to Hospital and Beds for SBAR handoffs and 108 ambulance bed reservation.`);
+  const btnRead = document.getElementById("btn-read");
+  const readCurrentScreen = () => {
+    if (!currentBundle) return;
+    const brief = buildWorkspaceSpeechBrief(currentBundle, currentMode, currentLang);
+    speakText(brief, currentLang === "hi" ? "hi-IN" : "en-IN");
+  };
+  onSpeechStateChange((speaking) => {
+    if (!btnRead) return;
+    btnRead.textContent = speaking ? "Stop Reading" : "Read Aloud";
+    btnRead.classList.toggle("active", speaking);
   });
+  btnRead.addEventListener("click", () => {
+    if (isSpeaking()) {
+      stopSpeaking();
+      return;
+    }
+    readCurrentScreen();
+  });
+
+  initAssistantWidget(() => ({
+    lang: currentLang,
+    mode: currentMode,
+    toast,
+    setMode,
+    refresh,
+    setLang,
+    setFontXl,
+    setContrast,
+    readCurrentScreen,
+    openSosCountdown,
+    openProfileModal,
+    openWorkspaceModal,
+    maskSosId: (id) => addMaskedId("sos", id),
+    setSiren: (enable) => {
+      if (Boolean(enable) !== isSirenActive()) toggleSiren();
+    },
+    sendHeartbeatNow: () =>
+      sendLiveDevicePing({
+        role: `Senior Phone (${currentBundle?.profile?.full_name || "Patient"})`,
+        status: "Awake & Safe",
+        loc: currentBundle?.profile?.village_or_city || "Home",
+        toast,
+        refresh,
+      }),
+  }));
 
   document.getElementById("btn-cancel-sos").addEventListener("click", async () => {
     const pinRequired = Boolean(currentBundle?.sos_security?.pin_lock_enabled);

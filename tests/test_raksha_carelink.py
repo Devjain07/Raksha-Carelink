@@ -240,7 +240,26 @@ class RakshaCareLinkEngineTests(unittest.TestCase):
           }
           const okRes = h('/api/sos/resolve', 'POST', { id: sos.id, pin: '2468' });
           if (okRes.duress_silent) throw new Error('Expected real Safe-PIN resolve');
-          console.log('STANDALONE_JS_OK');
+          const chat1 = h('/api/assistant/chat', 'POST', { message: 'Check scam: Dial *401*9988776655# now' });
+          if (!chat1.reply.includes('SCAM') || !chat1.actions.some((a) => a.mode === 'raksha')) {
+            throw new Error('Expected assistant scam scan in standalone engine');
+          }
+          const chat2 = h('/api/assistant/chat', 'POST', { message: 'Switch to Hindi' });
+          if (!chat2.actions.some((a) => a.type === 'set_lang' && a.lang === 'hi')) {
+            throw new Error('Expected assistant Hindi action');
+          }
+          Promise.all([
+            import('./public/js/voice.js'),
+          ]).then(([voice]) => {
+            const spoken = voice.humanizeSpeechText('BP 178/102 mmHg, SpO2 91%, check SBAR and ABHA via http://test.xyz');
+            if (!spoken.includes('178 over 102') || !spoken.includes('oxygen level')) {
+              throw new Error('Expected humanized speech normalization: ' + spoken);
+            }
+            const best = voice.pickBestVoice('en-IN');
+            const brief = voice.buildWorkspaceSpeechBrief(b1, 'raksha', 'en');
+            if (!brief.includes('Kamla Devi')) throw new Error('Expected workspace brief');
+            console.log('STANDALONE_JS_OK');
+          });
         }).catch((e) => { console.error(e); process.exit(1); });
         """
         proc = subprocess.run(
@@ -396,6 +415,7 @@ class RakshaCareLinkSecurityAndApiTests(unittest.TestCase):
             "/js/standalone_engine.js",
             "/js/graphics.js",
             "/js/voice.js",
+            "/js/assistant_view.js",
             "/js/home_view.js",
             "/js/monitor_view.js",
             "/js/raksha_view.js",
@@ -653,6 +673,128 @@ class RakshaCareLinkSecurityAndApiTests(unittest.TestCase):
         status, chain_raw, _ = self._req("/api/security/verify-chain", method="POST", payload={})
         self.assertEqual(status, 200)
         self.assertTrue(json.loads(chain_raw.decode("utf-8"))["valid"])
+
+    def test_assistant_actions_app_knowledge_and_internet_lookup(self) -> None:
+        from unittest.mock import patch
+
+        self._fetch_csrf()
+
+        # 1. Capabilities & complete feature knowledge
+        status, cap_raw, _ = self._req("/api/assistant/capabilities")
+        self.assertEqual(status, 200)
+        caps = json.loads(cap_raw.decode("utf-8"))
+        self.assertEqual(caps["name"], "Raksha Mitra")
+        self.assertGreaterEqual(len(caps["features_covered"]), 7)
+
+        status, feat_raw, _ = self._req(
+            "/api/assistant/chat",
+            method="POST",
+            payload={"message": "What can you do? Show all features", "context": {"allow_web": False}},
+        )
+        self.assertEqual(status, 200)
+        feat_reply = json.loads(feat_raw.decode("utf-8"))["reply"]
+        self.assertIn("Raksha Scam", feat_reply)
+        self.assertIn("HL7 FHIR R4", feat_reply)
+        self.assertIn("OWASP WAF", feat_reply)
+
+        # 2. Agentic actions executed directly via assistant
+        status, scam_chat_raw, _ = self._req(
+            "/api/assistant/chat",
+            method="POST",
+            payload={"message": "Check scam: Dial *401*9988776655# immediately for KYC"},
+        )
+        self.assertEqual(status, 200)
+        scam_chat = json.loads(scam_chat_raw.decode("utf-8"))
+        self.assertIn("RKS-", scam_chat["reply"])
+        self.assertTrue(scam_chat["refresh_needed"])
+        self.assertTrue(any(a["type"] == "navigate" and a["mode"] == "raksha" for a in scam_chat["actions"]))
+
+        status, upi_chat_raw, _ = self._req(
+            "/api/assistant/chat",
+            method="POST",
+            payload={"message": "Audit upi://pay?pa=sbi-refund@ybl&am=25000&tn=Verify%201"},
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("SCAM", json.loads(upi_chat_raw.decode("utf-8"))["reply"])
+
+        status, sos_chat_raw, _ = self._req(
+            "/api/assistant/chat",
+            method="POST",
+            payload={"message": "Send silent SOS right now"},
+        )
+        self.assertEqual(status, 200)
+        sos_chat = json.loads(sos_chat_raw.decode("utf-8"))
+        self.assertIn("SOS-", sos_chat["reply"])
+        self.assertTrue(sos_chat["refresh_needed"])
+
+        status, res_chat_raw, _ = self._req(
+            "/api/assistant/chat",
+            method="POST",
+            payload={"message": "Resolve active SOS"},
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("resolved", json.loads(res_chat_raw.decode("utf-8"))["reply"].lower())
+
+        status, hosp_chat_raw, _ = self._req(
+            "/api/assistant/chat",
+            method="POST",
+            payload={"message": "Find best hospital for Cardiology blood B+"},
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("District Civil Hospital ER", json.loads(hosp_chat_raw.decode("utf-8"))["reply"])
+
+        status, vit_chat_raw, _ = self._req(
+            "/api/assistant/chat",
+            method="POST",
+            payload={"message": "Log vitals BP 134/82 SpO2 97 sugar 122"},
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("GREEN", json.loads(vit_chat_raw.decode("utf-8"))["reply"])
+
+        status, ui_chat_raw, _ = self._req(
+            "/api/assistant/chat",
+            method="POST",
+            payload={"message": "Read this page aloud"},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(any(a["type"] == "read_aloud" for a in json.loads(ui_chat_raw.decode("utf-8"))["actions"]))
+
+        # 3. Live internet knowledge lookup (mocking Wikipedia OpenSearch + Summary responses)
+        class FakeResp:
+            def __init__(self, obj: object) -> None:
+                self._raw = json.dumps(obj).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self) -> "FakeResp":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        def fake_urlopen(req: urllib.request.Request, timeout: float = 3.0) -> FakeResp:
+            url = req.full_url
+            if "opensearch" in url:
+                return FakeResp(["Clopidogrel", ["Clopidogrel"]])
+            return FakeResp(
+                {
+                    "title": "Clopidogrel",
+                    "extract": "Clopidogrel is an antiplatelet medication used to reduce the risk of heart disease and stroke.",
+                    "content_urls": {"desktop": {"page": "https://en.wikipedia.org/wiki/Clopidogrel"}},
+                }
+            )
+
+        with patch("raksha_carelink.assistant.urllib.request.urlopen", side_effect=fake_urlopen):
+            status, web_raw, _ = self._req(
+                "/api/assistant/chat",
+                method="POST",
+                payload={"message": "What is Clopidogrel?", "context": {"allow_web": True}},
+            )
+            self.assertEqual(status, 200)
+            web_res = json.loads(web_raw.decode("utf-8"))
+            self.assertIn("antiplatelet medication", web_res["reply"])
+            self.assertTrue(any(c["url"] == "https://en.wikipedia.org/wiki/Clopidogrel" for c in web_res["citations"]))
 
     def test_multi_family_workspaces_and_telemetry_isolation(self) -> None:
         self._fetch_csrf()

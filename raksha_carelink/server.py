@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from .assistant import get_assistant_capabilities, handle_assistant_chat
 from .db import Database, get_database_for_space, sanitize_space_id
 from .engines import (
     build_fhir_r4_bundle,
@@ -337,6 +338,10 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
 
         if path == "/api/sos/security":
             self._send_json(HTTPStatus.OK, db.get_sos_security_public())
+            return
+
+        if path == "/api/assistant/capabilities":
+            self._send_json(HTTPStatus.OK, get_assistant_capabilities())
             return
 
         if path == "/api/bundle":
@@ -690,6 +695,15 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
         if path == "/api/sos/checkin-evaluate":
             triggered = db.evaluate_expired_checkins(client_ip=ip)
             self._send_json(HTTPStatus.OK, {"triggered_sos_ids": triggered})
+            return
+
+        if path == "/api/assistant/chat":
+            msg = str(body.get("message", "")).strip()
+            if not msg:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "message is required"})
+                return
+            out = handle_assistant_chat(db, msg, context=body.get("context") or {}, client_ip=ip)
+            self._send_json(HTTPStatus.OK, out)
             return
 
         if path == "/api/referrals":
