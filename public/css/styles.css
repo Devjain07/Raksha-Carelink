@@ -61,3 +61,51 @@ body.high-contrast .asst-cite-link {
   color: #facc15;
   border-color: #facc15;
 }
+/* ===== Senior Guided Tour Spotlight Overlay ===== */
+.guide-spotlight {
+  position: fixed;
+  z-index: 120;
+  border: 3px solid #facc15;
+  border-radius: 16px;
+  box-shadow: 0 0 0 9999px rgba(15, 23, 42, 0.72), 0 0 24px rgba(250, 204, 21, 0.65);
+  pointer-events: none;
+  transition: top 0.28s ease, left 0.28s ease, width 0.28s ease, height 0.28s ease;
+}
+.guide-card {
+  position: fixed;
+  z-index: 125;
+  background: var(--surface);
+  color: var(--text);
+  border: 2px solid var(--primary);
+  border-radius: 22px;
+  padding: 1.15rem 1.2rem;
+  box-shadow: 0 22px 54px rgba(15, 23, 42, 0.38);
+  max-height: 75vh;
+  overflow-y: auto;
+}
+.guide-head { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; margin-bottom: 0.55rem; }
+.guide-head-actions { display: flex; align-items: center; gap: 0.3rem; }
+.guide-mini-btn { border: 1px solid var(--border); background: var(--surface-alt); color: var(--text); border-radius: 999px; padding: 0.26rem 0.6rem; font-size: 0.76rem; font-weight: 800; cursor: pointer; min-height: 32px; }
+.guide-mini-btn.active { background: var(--primary); color: #fff; border-color: var(--primary); }
+.guide-progress { height: 6px; background: var(--border); border-radius: 99px; overflow: hidden; margin-bottom: 0.75rem; }
+.guide-progress-fill { height: 100%; background: linear-gradient(90deg, #1e3a8a, #0f766e); transition: width 0.25s ease; }
+.guide-title { margin: 0 0 0.45rem; font-size: 1.15rem; font-weight: 900; line-height: 1.25; }
+.guide-body { margin: 0 0 0.95rem; font-size: 0.96rem; line-height: 1.5; color: var(--text); }
+.guide-footer { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem; }
+.guide-nav-group { display: flex; gap: 0.45rem; }
+.guide-nudge { position: fixed; left: 1.2rem; bottom: 1.2rem; z-index: 84; background: var(--surface); color: var(--text); border: 2px solid var(--primary); border-radius: 18px; padding: 0.9rem 1rem; max-width: 295px; box-shadow: 0 14px 36px rgba(15, 23, 42, 0.22); }
+@media (max-width: 768px) { .guide-nudge { left: 0.85rem; right: 0.85rem; bottom: 4.9rem; max-width: none; } }
+body.high-contrast .guide-card, body.high-contrast .guide-nudge { background: var(--surface); border-color: var(--border); }
+
+/* ===== Raksha Mitra Interactive Enquiry & World-Knowledge Pills ===== */
+.asst-reply-chips { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.6rem; }
+.asst-reply-chip { border: 1.5px solid #93c5fd; background: #eff6ff; color: #1e3a8a; border-radius: 999px; padding: 0.36rem 0.72rem; font-size: 0.8rem; font-weight: 700; cursor: pointer; min-height: 34px; text-align: left; }
+.asst-reply-chip:hover { background: #1e3a8a; color: #ffffff; border-color: #1e3a8a; }
+.asst-sources-row { display: flex; flex-wrap: wrap; gap: 0.3rem; margin-top: 0.45rem; }
+.asst-source-pill { display: inline-block; padding: 0.16rem 0.52rem; border-radius: 999px; font-size: 0.7rem; font-weight: 700; background: #e0f2fe; color: #0369a1; border: 1px solid #bae6fd; }
+.asst-citations-grid { display: flex; flex-direction: column; gap: 0.28rem; margin-top: 0.48rem; }
+.asst-cite-link { display: inline-block; font-size: 0.78rem; font-weight: 600; color: #1d4ed8; text-decoration: none; background: #f8fafc; border: 1px solid #dbe4f2; border-radius: 10px; padding: 0.3rem 0.55rem; word-break: break-word; }
+.asst-cite-link:hover { background: #eff6ff; border-color: #93c5fd; }
+.asst-thinking { font-style: italic; color: #475569; display: inline-flex; align-items: center; gap: 0.15rem; }
+.asst-dots { animation: rc-pulse 1.1s infinite ease-in-out; font-weight: 900; }
+body.high-contrast .asst-reply-chip, body.high-contrast .asst-source-pill, body.high-contrast .asst-cite-link { background: #1f2937; color: #facc15; border-color: #facc15; }
