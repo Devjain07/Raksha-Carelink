@@ -22,16 +22,13 @@ export function renderHomeView(container, bundle, ctx) {
           and an <strong>Enterprise OWASP WAF + Zero-Knowledge AES-256 Vault</strong>.
         </p>
         <div class="form-inline" style="margin-bottom:1rem;">
-          <button class="btn btn-primary btn-lg" id="home-tour-btn" type="button">${isHi ? "वरिष्ठ नागरिक ऐप टूर शुरू करें" : "Start Guided App Tour (For Seniors)"}</button>
-          <button class="btn btn-outline btn-lg" data-nav="raksha" type="button">Check Scam / Offline SOS</button>
+          <button class="btn btn-primary btn-lg" data-nav="raksha" type="button">Check Scam / Offline SOS</button>
           <button class="btn btn-teal btn-lg" data-nav="monitor" type="button">Live Mobile Monitor</button>
           <button class="btn btn-dark btn-lg" data-nav="referral" type="button">PHC → Hospital &amp; 108 Beds</button>
-          <button class="btn btn-outline btn-lg" id="home-auth-btn" type="button">${ctx.authUser ? "My Private Vault" : "Private Profile Sign In"}</button>
           <button class="btn btn-outline btn-lg" id="home-setup-btn" type="button">Personalize Profile</button>
-          <button class="btn btn-outline btn-lg" id="home-space-btn" type="button">Pair Phone / Family Space</button>
+          <button class="btn btn-outline btn-lg" id="home-space-btn" type="button">Pair Phone / Private Space</button>
         </div>
         <div class="muted">
-          ${ctx.authUser ? `<span class="badge badge-ok">PRIVATE ISOLATED ACCOUNT</span> ` : `<span class="badge badge-info">OPEN WORKSPACE</span> `}
           Workspace: <strong>${esc(bundle.workspace_id || "DEMO-INDIA")}</strong> • Profile: <strong>${esc(profile.full_name)}</strong> (${esc(profile.age)}y, Blood ${esc(profile.blood_group)}, ABHA ${esc(profile.abha_id)})
         </div>
       </div>
@@ -128,15 +125,7 @@ export function renderHomeView(container, bundle, ctx) {
   container.querySelectorAll("[data-nav]").forEach((btn) => {
     btn.addEventListener("click", () => ctx.setMode(btn.getAttribute("data-nav")));
   });
-  const tourBtn = document.getElementById("home-tour-btn");
-  if (tourBtn && ctx.startGuidedTour) {
-    tourBtn.addEventListener("click", () => ctx.startGuidedTour());
-  }
   document.getElementById("home-setup-btn").addEventListener("click", ctx.openProfileModal);
-  const homeAuthBtn = document.getElementById("home-auth-btn");
-  if (homeAuthBtn && ctx.openAuthModal) {
-    homeAuthBtn.addEventListener("click", ctx.openAuthModal);
-  }
   const spaceBtn = document.getElementById("home-space-btn");
   if (spaceBtn && ctx.openWorkspaceModal) {
     spaceBtn.addEventListener("click", ctx.openWorkspaceModal);

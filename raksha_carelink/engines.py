@@ -5,69 +5,17 @@ from __future__ import annotations
 import re
 from datetime import datetime, timezone
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urlparse
 
 from .knowledge_base import (
-    DANGEROUS_EXTENSIONS,
-    OFFICIAL_DOMAINS,
     SCAM_PATTERNS,
     SPOOF_CALL_PREFIXES,
     SPOOF_KEYWORDS,
     SUSPICIOUS_TLDS,
     TELEMARKETER_PREFIXES,
     TRAI_VERIFIED_SUFFIXES,
-    UPI_CONSUMER_HANDLES,
     URL_SHORTENERS,
 )
-from .security import compute_evidence_seal
-
-ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u2060\ufeff]")
-UPI_URI_RE = re.compile(r"(upi://pay\?[^\s]+)", re.I)
-UPI_VPA_RE = re.compile(r"\b([a-z0-9._-]{2,}@[a-z0-9]{2,})\b", re.I)
-
-
-def normalize_threat_indicator(value: str) -> str:
-    """Normalize URL host, phone number, UPI VPA, or filename for consistent blocklist matching."""
-    raw = str(value or "").strip().lower()
-    if not raw:
-        return ""
-    if raw.startswith("http://") or raw.startswith("https://") or raw.startswith("www."):
-        norm = raw if raw.startswith("http") else f"http://{raw}"
-        host = (urlparse(norm).hostname or "").lower()
-        return host or raw
-    if raw.startswith("upi://"):
-        qs = parse_qs(urlparse(raw).query)
-        pa = (qs.get("pa") or [""])[0].strip().lower()
-        return pa or raw
-    if "@" in raw and " " not in raw:
-        return raw
-    if any(raw.endswith(ext) for ext in DANGEROUS_EXTENSIONS):
-        return raw
-    compact_phone = re.sub(r"[\s\-()]", "", raw)
-    if re.fullmatch(r"\+?\d{7,15}", compact_phone):
-        return compact_phone
-    return raw
-
-
-def matches_blocklist(candidates: list[str], blocklist: list[dict[str, Any]] | None) -> list[str]:
-    """Return matching blocklist indicator values for any candidate identifier/URL/VPA."""
-    if not blocklist:
-        return []
-    norm_candidates = {normalize_threat_indicator(c) for c in candidates if c and str(c).strip()}
-    raw_joined = " ".join(str(c).lower() for c in candidates if c)
-    matched: list[str] = []
-    for entry in blocklist:
-        norm_entry = str(entry.get("normalized_value") or normalize_threat_indicator(entry.get("indicator_value", ""))).lower()
-        if not norm_entry:
-            continue
-        if norm_entry in norm_candidates or (len(norm_entry) >= 5 and norm_entry in raw_joined):
-            matched.append(str(entry.get("indicator_value") or norm_entry))
-    return list(dict.fromkeys(matched))
-
-
-def is_official_domain(host: str) -> bool:
-    clean = host.strip().lower().rstrip(".")
-    return any(clean == dom or clean.endswith(f".{dom}") for dom in OFFICIAL_DOMAINS)
 
 
 def extract_first_url(text: str) -> str:
@@ -78,22 +26,16 @@ def extract_first_url(text: str) -> str:
 def inspect_url(url: str) -> tuple[int, list[str]]:
     if not url:
         return 0, []
-    normalized = url.strip() if url.lower().strip().startswith("http") else f"http://{url.strip()}"
+    normalized = url if url.lower().startswith("http") else f"http://{url}"
     parsed = urlparse(normalized)
     host = (parsed.hostname or "").lower()
     score = 0
     flags: list[str] = []
 
-    if ZERO_WIDTH_RE.search(url):
-        score += 36
-        flags.append("Invisible Zero-Width Character Obfuscation in URL")
-    if "@" in (parsed.netloc or ""):
-        score += 45
-        flags.append("Deceptive '@' Credential Authority Phishing URL")
-    if normalized.lower().startswith("http://"):
+    if normalized.startswith("http://"):
         score += 14
         flags.append("Unencrypted HTTP Link (Not HTTPS)")
-    if "xn--" in host or (host and not host.isascii()):
+    if "xn--" in host or not host.isascii():
         score += 34
         flags.append("Internationalized Homograph / Punycode Spoof Domain")
     if any(host.endswith(tld) for tld in SUSPICIOUS_TLDS):
@@ -105,160 +47,32 @@ def inspect_url(url: str) -> tuple[int, list[str]]:
     if re.match(r"^\d{1,3}(?:\.\d{1,3}){3}$", host):
         score += 35
         flags.append("Raw IP Address Link Instead of Official Domain")
-    if any(k in host for k in SPOOF_KEYWORDS) and not is_official_domain(host):
-        score += 35
-        flags.append(f"Lookalike Official Brand/Gov Impersonation Outside Verified Registry ({host})")
-    if host.count(".") >= 4 or host.count("-") >= 3:
-        score += 20
-        flags.append("Suspicious Subdomain Stacking or Hyphen-Stuffed Phishing Host")
-    try:
-        if parsed.port not in (None, 80, 443):
-            score += 20
-            flags.append(f"Non-Standard Web Port (:{parsed.port})")
-    except ValueError:
-        score += 25
-        flags.append("Malformed Port / Authority Segment in URL")
-    if re.search(r"[?&](?:redirect|next|url|target)=https?%3a|[?&](?:redirect|next|url|target)=https?://", normalized, re.I):
-        score += 22
-        flags.append("Open-Redirect Obfuscated Destination Parameter")
-    if any(url.lower().strip().endswith(ext) for ext in DANGEROUS_EXTENSIONS):
-        score += 52
-        flags.append("Direct Executable / .apk Download Link (OTP Stealer Risk)")
+    if any(k in host for k in SPOOF_KEYWORDS) and not host.endswith(".gov.in") and not host.endswith(".co.in"):
+        score += 32
+        flags.append(f"Lookalike Official Brand/Gov Impersonation ({host})")
+    if url.lower().strip().endswith(".apk"):
+        score += 50
+        flags.append("Direct Android .apk Download Link (OTP Stealer Risk)")
 
     return score, flags
 
 
-def inspect_upi_payload(
-    raw_input: str,
-    context: str = "",
-    blocklist: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    """Audit a UPI QR URI (upi://pay?...) or UPI handle (name@handle) for payment/PIN traps."""
-    raw = raw_input.strip()
-    low_all = f"{raw} {context}".lower()
-    vpa = ""
-    payee_name = ""
-    amount_val: float | None = None
-    amount_str = ""
-    note = ""
-    tr_ref = ""
-    mc_code = ""
-
-    if raw.lower().startswith("upi://"):
-        parsed = urlparse(raw)
-        qs = parse_qs(parsed.query)
-        vpa = (qs.get("pa") or [""])[0].strip()
-        payee_name = (qs.get("pn") or [""])[0].strip()
-        amount_str = (qs.get("am") or [""])[0].strip()
-        note = (qs.get("tn") or [""])[0].strip()
-        tr_ref = (qs.get("tr") or [""])[0].strip()
-        mc_code = (qs.get("mc") or [""])[0].strip()
-        if amount_str:
-            try:
-                amount_val = float(amount_str)
-            except ValueError:
-                amount_val = None
-    else:
-        m = UPI_VPA_RE.search(raw)
-        vpa = m.group(1) if m else raw
-
-    score = 0
-    flags: list[str] = []
-
-    bl_matches = matches_blocklist([raw, vpa], blocklist)
-    if bl_matches:
-        score = 100
-        flags.append(f"Matched Personal Quarantine Blocklist ({', '.join(bl_matches)})")
-
-    if any(w in low_all for w in ("receive", "refund", "cashback", "prize", "lottery", "claim", "unlock", "kyc", "verify")):
-        score += 48
-        flags.append("UPI 'Enter PIN to Receive Money / Refund' Collect Trap")
-
-    vpa_low = vpa.lower()
-    pn_low = payee_name.lower()
-    is_consumer_handle = any(vpa_low.endswith(h) for h in UPI_CONSUMER_HANDLES)
-    if any(k in vpa_low or k in pn_low for k in (*SPOOF_KEYWORDS, "cbi", "customs", "trai", "challan")) and (
-        is_consumer_handle or "@" in vpa_low
-    ):
-        score += 38
-        flags.append(f"Unverified Consumer/Personal UPI Handle Impersonating Official Entity ({vpa or raw})")
-
-    if amount_val is not None:
-        if amount_val >= 5000:
-            score += 24
-            flags.append(f"High Pre-Filled UPI Debit Amount (INR {amount_val:g})")
-        if amount_val >= 100 and re.search(r"\b(?:rs\.?\s*1|₹\s*1|1\s*rupee|verify|kyc|test|refund)\b", f"{note} {context}".lower()):
-            score += 42
-            flags.append(f"Hidden Amount Tampering: Note claims verification/₹1 while QR debits INR {amount_val:g}")
-        if amount_val >= 1000 and not tr_ref and not mc_code:
-            score += 14
-            flags.append("Unverified Merchant QR (Missing Merchant Category MC & Transaction Ref)")
-
-    if vpa and not re.fullmatch(r"[a-zA-Z0-9._-]{2,}@[a-zA-Z0-9]{2,}", vpa):
-        score += 22
-        flags.append("Malformed or Suspiciously Obfuscated UPI VPA Syntax")
-
-    score = min(100, score)
-    if score >= 55:
-        verdict = "Scam"
-        guidance = "DO NOT SCAN OR ENTER UPI PIN: High-risk UPI collect trap, spoofed handle, or hidden amount tampering."
-        hindi = "UPI PIN न डालें: यह नकली UPI हैंडल या पैसे काटने वाला QR जाल है। पैसे प्राप्त करने के लिए कभी PIN नहीं लगता।"
-    elif score >= 22:
-        verdict = "Verify"
-        guidance = "VERIFY PAYEE FIRST: Confirm the recipient's real name and exact rupee amount before authorizing UPI PIN."
-        hindi = "पहले नाम और राशि जांचें: UPI PIN डालने से पहले प्राप्तकर्ता और रकम की दोबारा पुष्टि करें।"
-    else:
-        verdict = "Likely Safe"
-        guidance = "No UPI impersonation or amount-tampering lure found. Always verify payee name on screen before paying."
-        hindi = "UPI विवरण सामान्य दिखता है, फिर भी PIN डालने से पहले नाम और राशि जरूर जांचें।"
-
-    return {
-        "raw_input": raw,
-        "vpa": vpa,
-        "payee_name": payee_name,
-        "amount": amount_str,
-        "note": note,
-        "verdict": verdict,
-        "risk_score": score,
-        "indicators": list(dict.fromkeys(flags)) or ["No UPI collect lure or VPA spoof detected"],
-        "plain_explanation": guidance,
-        "hindi_explanation": hindi,
-    }
-
-
-def inspect_caller_or_apk(
-    identifier: str,
-    context: str = "",
-    blocklist: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    """Screen a caller phone number, SMS header, UPI handle/URI, USSD code, or downloaded filename (.apk/.exe)."""
+def inspect_caller_or_apk(identifier: str, context: str = "") -> dict[str, Any]:
+    """Screen a caller phone number, SMS header, UPI handle, or downloaded filename (.apk)."""
     raw = identifier.strip()
     low = f"{raw} {context}".lower()
     score = 0
     flags: list[str] = []
 
-    bl_matches = matches_blocklist([raw], blocklist)
-    if bl_matches:
-        score = 100
-        flags.append(f"Matched Personal Quarantine Blocklist ({', '.join(bl_matches)})")
-
-    # 1. Malicious .apk / executable sideload check + double-extension disguise
-    if any(ext in low for ext in DANGEROUS_EXTENSIONS):
+    # 1. Malicious .apk sideload check
+    if ".apk" in low:
         score += 75
-        flags.append("Malicious Android .apk / Executable Sideloading Risk")
-        if re.search(r"\.(?:pdf|jpg|jpeg|png|doc|docx)\.(?:apk|exe|bat|scr|zip)\b", low):
-            score += 25
-            flags.append("Double-Extension Malware Disguise (e.g. .pdf.apk)")
+        flags.append("Malicious Android .apk Sideloading Risk")
         if any(k in low for k in ("kyc", "sbi", "hdfc", "pm", "kisan", "rto", "challan", "electricity", "wedding", "bill")):
             score += 20
             flags.append("Disguised Gov/Bank/Utility APK Bait")
 
-    # 2. USSD Call-Forwarding / SIM OTP Hijack Dial Codes (*401*, **21*, etc.)
-    if re.search(r"(\*401\*|\*\*21\*|\*\*61\*|\*\*67\*)", low):
-        score += 85
-        flags.append("Dangerous USSD Call-Forwarding Code (*401*/**21*) — Diverts Calls & OTPs! Dial ##002# to reset.")
-
-    # 3. International spoofed police/official numbers
+    # 2. International spoofed police/official numbers
     compact = re.sub(r"[\s\-()]", "", raw)
     if any(compact.startswith(p) for p in SPOOF_CALL_PREFIXES):
         score += 55
@@ -267,7 +81,7 @@ def inspect_caller_or_apk(
         score += 28
         flags.append("140 Bulk Telemarketing / Unsolicited Number")
 
-    # 4. TRAI SMS Header check (e.g. AD-SBIINB-S)
+    # 3. TRAI SMS Header check (e.g. AD-SBIINB-S)
     upper_id = raw.upper()
     if re.match(r"^[A-Z]{2}-[A-Z0-9]{4,8}-([GSTP])$", upper_id):
         if upper_id.endswith(TRAI_VERIFIED_SUFFIXES):
@@ -276,12 +90,10 @@ def inspect_caller_or_apk(
             score += 25
             flags.append("Promotional (-P) SMS Header — Do Not Trust Urgent Claims")
 
-    # 5. UPI URI or handle check
-    if raw.lower().startswith("upi://") or UPI_VPA_RE.search(raw):
-        upi_res = inspect_upi_payload(raw, context=context, blocklist=blocklist)
-        score = max(score, score + upi_res["risk_score"]) if upi_res["risk_score"] > 0 else score
-        if upi_res["risk_score"] > 0:
-            flags.extend(upi_res["indicators"])
+    # 4. Suspicious UPI handle / collect lure
+    if "@" in raw and "receive" in low:
+        score += 45
+        flags.append("UPI 'Enter PIN to Receive Money' Collect Trap")
 
     for pattern, weight, label in SCAM_PATTERNS:
         if re.search(pattern, low):
@@ -291,8 +103,8 @@ def inspect_caller_or_apk(
     score = min(100, score)
     if score >= 55:
         verdict = "Scam"
-        guidance = "BLOCK IMMEDIATELY: High-risk spoof caller, USSD forwarding hijack, UPI trap, or malicious .apk file. Never install .apk files from chats."
-        hindi = "तुरंत ब्लॉक करें: यह नकली कॉल, कॉल-फॉरवर्डिंग जाल, UPI धोखा या खतरनाक .apk फाइल है। व्हाट्सएप से आई कोई भी .apk फाइल इंस्टॉल न करें।"
+        guidance = "BLOCK IMMEDIATELY: High-risk spoof caller, UPI collect trap, or malicious .apk file. Never install .apk files from chats."
+        hindi = "तुरंत ब्लॉक करें: यह नकली कॉल, UPI जाल या खतरनाक .apk फाइल है। व्हाट्सएप से आई कोई भी .apk फाइल इंस्टॉल न करें।"
     elif score >= 22:
         verdict = "Verify"
         guidance = "VERIFY FIRST: Unverified promotional or suspicious caller. Hang up and dial the official printed helpline yourself."
@@ -317,7 +129,6 @@ def classify_scam_input(
     content: str,
     url_hint: str = "",
     screenshot_preview: str = "",
-    blocklist: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     combined = f"{content} {url_hint}".strip()
     low = combined.lower()
@@ -333,21 +144,6 @@ def classify_scam_input(
     url_score, url_flags = inspect_url(extracted_url)
     score += url_score
     indicators.extend(url_flags)
-
-    # Check UPI payment URI or handle if present
-    upi_m = UPI_URI_RE.search(combined) or UPI_VPA_RE.search(combined)
-    upi_target = upi_m.group(1) if upi_m else ""
-    if upi_target:
-        upi_res = inspect_upi_payload(upi_target, context=combined, blocklist=blocklist)
-        if upi_res["risk_score"] > 0:
-            score += upi_res["risk_score"]
-            indicators.extend(upi_res["indicators"])
-
-    # Check personal workspace blocklist
-    bl_matches = matches_blocklist([content, extracted_url, upi_target], blocklist)
-    if bl_matches:
-        score = 100
-        indicators.insert(0, f"Matched Personal Quarantine Blocklist ({', '.join(bl_matches)})")
 
     unique_indicators = list(dict.fromkeys(indicators))
     score = min(100, score)
@@ -381,11 +177,10 @@ def classify_scam_input(
         unique_indicators = ["No fraud, phishing, or urgency markers detected"]
 
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    evidence_seal = compute_evidence_seal("PENDING", now_str, input_type, extracted_url, score, content.strip())
     report_summary = (
         f"1930 / Chakshu Incident Draft ({now_str}) | Channel: {input_type} | Verdict: {verdict} ({score}/100) | "
         f"URL: {extracted_url or 'None'} | Indicators: {', '.join(unique_indicators)} | "
-        f"Seal: {evidence_seal[:16]} | Excerpt: {content[:160].strip()}"
+        f"Excerpt: {content[:180].strip()}"
     )
 
     return {
@@ -399,31 +194,16 @@ def classify_scam_input(
         "plain_explanation": plain,
         "hindi_explanation": hindi,
         "report_1930_summary": report_summary,
-        "evidence_hash": evidence_seal,
-        "safe_hold_locked": 1 if verdict == "Scam" else 0,
     }
 
 
-def build_sos_sms_payload(
-    profile: dict[str, Any],
-    location_label: str,
-    lat: float | None,
-    lon: float | None,
-    redact_medical: bool = False,
-    sos_ref: str = "",
-) -> str:
+def build_sos_sms_payload(profile: dict[str, Any], location_label: str, lat: float | None, lon: float | None) -> str:
     loc_part = f"{location_label}"
     if lat is not None and lon is not None:
         loc_part += f" (https://maps.google.com/?q={lat:.5f},{lon:.5f})"
-    ref_tag = f" [{sos_ref}]" if sos_ref else ""
-    if redact_medical:
-        return (
-            f"EMERGENCY SOS{ref_tag}: {profile['full_name']} needs urgent help! "
-            f"Loc: {loc_part} | Medical details shielded for privacy — call trusted contact immediately."
-        )
     allergies = ", ".join(profile.get("allergies", [])) or "None"
     return (
-        f"EMERGENCY SOS{ref_tag}: {profile['full_name']} ({profile['age']}y, Blood {profile['blood_group']}) needs urgent help! "
+        f"EMERGENCY SOS: {profile['full_name']} ({profile['age']}y, Blood {profile['blood_group']}) needs urgent help! "
         f"Loc: {loc_part} | Allergies: {allergies} | ABHA: {profile.get('abha_id', 'N/A')}"
     )
 

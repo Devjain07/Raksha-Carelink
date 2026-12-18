@@ -35,27 +35,12 @@ export function getCurrentSpaceId() {
   }
 }
 
-export function purgePrivateBrowserCache(spaceId) {
-  try {
-    const safe = sanitizeSpaceId(spaceId);
-    if (safe.startsWith("USR-")) {
-      localStorage.removeItem(`${CACHE_KEY}_${safe}`);
-      localStorage.removeItem(`${ICE_QR_KEY}_${safe}`);
-      localStorage.removeItem(`${QUEUE_KEY}_${safe}`);
-      sessionStorage.removeItem(`raksha_masked_sos_v1_${safe}`);
-      sessionStorage.removeItem(`raksha_masked_hold_v1_${safe}`);
-    }
-  } catch {
-    // Ignore storage error
-  }
-}
-
 export function setCurrentSpaceId(raw) {
   const safe = sanitizeSpaceId(raw);
   try {
     localStorage.setItem(SPACE_KEY, safe);
     const url = new URL(window.location.href);
-    if (safe === "DEMO-INDIA" || safe.startsWith("USR-")) url.searchParams.delete("space");
+    if (safe === "DEMO-INDIA") url.searchParams.delete("space");
     else url.searchParams.set("space", safe);
     window.history.replaceState({}, "", url.toString());
   } catch {
@@ -172,7 +157,7 @@ export async function apiRequest(path, options = {}) {
     }
 
     backendMode = "cloud";
-    if (path === "/api/bundle" && method === "GET" && !spaceId.startsWith("USR-")) {
+    if (path === "/api/bundle" && method === "GET") {
       localStorage.setItem(`${CACHE_KEY}_${spaceId}`, JSON.stringify(data));
     }
     if (method !== "GET" && rtChannel) {

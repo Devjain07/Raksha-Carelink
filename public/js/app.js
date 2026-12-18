@@ -8,10 +8,8 @@ import {
   getOfflineQueue,
   loadPairingQrSvg,
   onRealtimeBroadcast,
-  purgePrivateBrowserCache,
   setCurrentSpaceId,
 } from "./api.js";
-import { initAssistantWidget } from "./assistant_view.js";
 import { renderEmergencyView } from "./emergency_view.js";
 import { renderHomeView } from "./home_view.js";
 import { renderMonitorView, sendLiveDevicePing } from "./monitor_view.js";
@@ -19,21 +17,13 @@ import { renderRakshaView } from "./raksha_view.js";
 import { renderRecoveryView } from "./recovery_view.js";
 import { renderReferralView } from "./referral_view.js";
 import { renderSecurityView } from "./security_view.js";
-import { startGuidedTour } from "./tour_guide.js";
-import {
-  buildWorkspaceSpeechBrief,
-  isSpeaking,
-  onSpeechStateChange,
-  speakText,
-  stopSpeaking,
-} from "./voice.js";
+import { speakText } from "./voice.js";
 
 const root = document.getElementById("app-root");
 const netBadge = document.getElementById("net-badge");
 const wafPill = document.getElementById("waf-pill");
 const rtClock = document.getElementById("rt-clock");
 const btnSpace = document.getElementById("btn-space");
-const btnAuth = document.getElementById("btn-auth");
 const syncBanner = document.getElementById("sync-banner");
 const toastBox = document.getElementById("toast-container");
 
@@ -44,80 +34,10 @@ if (!["home", "monitor", "raksha", "referral", "recovery", "emergency", "securit
 
 let currentLang = localStorage.getItem("rc_lang") || "en";
 let currentBundle = null;
-let authUser = null;
-let latestRecoveryCode = "";
 let sosTimer = null;
 let autoBeaconTimer = null;
 let pollCounter = 0;
 let lastAlertSignature = "";
-let sirenState = null;
-
-function maskedKey(kind) {
-  return `raksha_masked_${kind}_v1_${getCurrentSpaceId()}`;
-}
-
-function getMaskedIds(kind) {
-  try {
-    return JSON.parse(sessionStorage.getItem(maskedKey(kind)) || "[]").map(Number);
-  } catch {
-    return [];
-  }
-}
-
-function addMaskedId(kind, id) {
-  const next = [...new Set([...getMaskedIds(kind), Number(id)])];
-  try {
-    sessionStorage.setItem(maskedKey(kind), JSON.stringify(next));
-  } catch {
-    // Ignore storage error
-  }
-}
-
-function isSirenActive() {
-  return Boolean(sirenState);
-}
-
-function toggleSiren() {
-  if (sirenState) {
-    clearInterval(sirenState.timer);
-    try { sirenState.osc.stop(); } catch {}
-    try { sirenState.ctx.close(); } catch {}
-    sirenState = null;
-    toast("Distress siren stopped.");
-    renderCurrentView();
-    return false;
-  }
-  try {
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtx) {
-      toast("Audio siren unavailable on this browser.");
-      return false;
-    }
-    const audioCtx = new AudioCtx();
-    const osc = audioCtx.createOscillator();
-    const gain = audioCtx.createGain();
-    osc.type = "sawtooth";
-    osc.frequency.setValueAtTime(840, audioCtx.currentTime);
-    gain.gain.setValueAtTime(0.16, audioCtx.currentTime);
-    osc.connect(gain);
-    gain.connect(audioCtx.destination);
-    osc.start();
-    let high = false;
-    const timer = setInterval(() => {
-      high = !high;
-      try {
-        osc.frequency.setValueAtTime(high ? 1180 : 840, audioCtx.currentTime);
-      } catch {}
-    }, 320);
-    sirenState = { ctx: audioCtx, osc, timer };
-    toast("Loud distress siren active! Tap again to stop.");
-    renderCurrentView();
-    return true;
-  } catch {
-    toast("Tap again to allow audio siren.");
-    return false;
-  }
-}
 
 function toast(msg) {
   const el = document.createElement("div");
@@ -154,13 +74,8 @@ function updateNetStatus() {
 }
 
 function updateSpaceBadge() {
-  const spaceId = currentBundle?.workspace_id || getCurrentSpaceId();
   if (btnSpace) {
-    btnSpace.textContent = authUser ? `Vault: ${spaceId}` : `Space: ${spaceId}`;
-  }
-  if (btnAuth) {
-    btnAuth.textContent = authUser ? `Locked: ${authUser.display_name}` : "Private Profiles";
-    btnAuth.classList.toggle("active", Boolean(authUser));
+    btnSpace.textContent = `Space: ${currentBundle?.workspace_id || getCurrentSpaceId()}`;
   }
 }
 
@@ -194,16 +109,14 @@ function playAlertChime(title, bodyText) {
 }
 
 function checkLiveAlerts(bundle) {
-  const masked = getMaskedIds("sos");
-  const activeSos = (bundle.sos_events || []).filter((s) => s.active && !masked.includes(s.id) && !s.silent_mode).length;
-  const duressSos = (bundle.sos_events || []).filter((s) => s.active && s.duress_triggered && !masked.includes(s.id)).length;
+  const activeSos = (bundle.sos_events || []).filter((s) => s.active).length;
   const redVitals = (bundle.recovery_vitals || []).filter((v) => v.escalation_zone === "RED").length;
   const highScams = (bundle.scam_scans || []).filter((s) => s.verdict === "Scam" && !s.reported_1930).length;
-  const sig = `${activeSos}:${duressSos}:${redVitals}:${highScams}`;
-  if (lastAlertSignature && sig !== lastAlertSignature && (activeSos > 0 || duressSos > 0 || redVitals > 0 || highScams > 0)) {
+  const sig = `${activeSos}:${redVitals}:${highScams}`;
+  if (lastAlertSignature && sig !== lastAlertSignature && (activeSos > 0 || redVitals > 0 || highScams > 0)) {
     playAlertChime(
       "RakshaCareLink Live Alert",
-      `Active SOS: ${activeSos + duressSos} | RED Vitals: ${redVitals} | Unfiled Scams: ${highScams}`
+      `Active SOS: ${activeSos} | RED Vitals: ${redVitals} | Unfiled Scams: ${highScams}`
     );
   }
   lastAlertSignature = sig;
@@ -224,13 +137,6 @@ function startRealtimeTelemetry() {
 
   // Fast 5s polling on Live Monitor tab; 15s polling on other workspaces when user is not typing
   setInterval(() => {
-    const armed = (currentBundle?.safety_checkins || []).find((c) => c.status === "ARMED");
-    if (armed && new Date(armed.expires_at).getTime() <= Date.now()) {
-      apiRequest("/api/sos/checkin-evaluate", { method: "POST", body: "{}" })
-        .then(() => refresh({ skipRender: false }))
-        .catch(() => {});
-      return;
-    }
     pollCounter += 1;
     const isMonitor = currentMode === "monitor";
     if (!isMonitor && pollCounter % 3 !== 0) return;
@@ -268,38 +174,19 @@ function setMode(mode) {
     b.classList.toggle("active", b.getAttribute("data-mode") === mode);
   });
   window.scrollTo({ top: 0, behavior: "smooth" });
-  return renderCurrentView();
-}
-
-function getTourCtx() {
-  return {
-    lang: currentLang,
-    mode: currentMode,
-    toast,
-    setMode,
-  };
+  renderCurrentView();
 }
 
 async function renderCurrentView() {
   if (!currentBundle) return;
   const ctx = {
     lang: currentLang,
-    authUser,
     toast,
     setMode,
     refresh,
     openSosCountdown,
-    triggerSilentSos,
-    toggleSiren,
-    isSirenActive,
-    getMaskedSosIds: () => getMaskedIds("sos"),
-    maskSosId: (id) => addMaskedId("sos", id),
-    getMaskedHoldIds: () => getMaskedIds("hold"),
-    maskHoldId: (id) => addMaskedId("hold", id),
     openProfileModal,
     openWorkspaceModal,
-    openAuthModal,
-    startGuidedTour: (opts = {}) => startGuidedTour({ getCtx: getTourCtx, ...opts }),
     toggleAutoBeacon,
     isAutoBeaconEnabled,
   };
@@ -313,24 +200,6 @@ async function renderCurrentView() {
   else await renderEmergencyView(root, currentBundle, ctx);
 }
 
-async function syncAuthSession() {
-  try {
-    const me = await apiRequest("/api/auth/me");
-    if (me?.authenticated && me.user) {
-      authUser = me.user;
-      setCurrentSpaceId(me.user.space_id);
-    } else {
-      authUser = null;
-      if (getCurrentSpaceId().startsWith("USR-")) {
-        setCurrentSpaceId("DEMO-INDIA");
-      }
-    }
-  } catch {
-    authUser = null;
-  }
-  updateSpaceBadge();
-}
-
 async function refresh(options = {}) {
   try {
     currentBundle = await apiRequest("/api/bundle");
@@ -341,47 +210,8 @@ async function refresh(options = {}) {
       await renderCurrentView();
     }
   } catch (err) {
-    if (err.status === 403 && getCurrentSpaceId().startsWith("USR-")) {
-      const old = getCurrentSpaceId();
-      purgePrivateBrowserCache(old);
-      authUser = null;
-      setCurrentSpaceId("DEMO-INDIA");
-      updateSpaceBadge();
-      toast("Private profile locked — please sign in to unlock.");
-      currentBundle = await apiRequest("/api/bundle");
-      if (!options.skipRender) await renderCurrentView();
-      return;
-    }
     root.innerHTML = `<div class="alert-banner danger">Failed to load RakshaCareLink: ${esc(err.message)}</div>`;
   }
-}
-
-async function triggerSilentSos() {
-  let lat = null;
-  let lon = null;
-  try {
-    if (navigator.geolocation) {
-      const pos = await new Promise((resolve, reject) =>
-        navigator.geolocation.getCurrentPosition(resolve, reject, { timeout: 2000 })
-      );
-      lat = pos.coords.latitude;
-      lon = pos.coords.longitude;
-    }
-  } catch {
-    // Fallback cleanly without GPS
-  }
-  await apiRequest("/api/sos", {
-    method: "POST",
-    body: JSON.stringify({
-      trigger_source: "Silent Covert SOS",
-      silent_mode: true,
-      latitude: lat,
-      longitude: lon,
-      location_label: currentBundle?.profile?.village_or_city || "Home",
-    }),
-  });
-  toast("Silent covert SOS transmitted to family monitor.");
-  await refresh();
 }
 
 async function dispatchSos() {
@@ -402,34 +232,23 @@ async function dispatchSos() {
     // Fallback cleanly without GPS
   }
 
-  const silentDefault = Boolean(currentBundle?.sos_security?.silent_default);
   await apiRequest("/api/sos", {
     method: "POST",
     body: JSON.stringify({
-      trigger_source: silentDefault ? "Silent SOS Countdown" : "5-Second SOS Countdown",
-      silent_mode: silentDefault,
+      trigger_source: "5-Second SOS Countdown",
       latitude: lat,
       longitude: lon,
       location_label: currentBundle?.profile?.village_or_city || "Home",
     }),
   });
-  if (!silentDefault) {
-    speakText("Emergency SOS alert activated. Offline SMS ready to share.");
-  }
-  toast(silentDefault ? "Silent SOS activated!" : "SOS Alert Activated!");
+  speakText("Emergency SOS alert activated. Offline SMS ready to share.");
+  toast("SOS Alert Activated!");
   await refresh();
 }
 
 function openSosCountdown() {
   const modal = document.getElementById("sos-modal");
   const numEl = document.getElementById("sos-countdown");
-  const pinBox = document.getElementById("sos-cancel-pin-box");
-  const pinInp = document.getElementById("sos-cancel-pin");
-  const pinRequired = Boolean(currentBundle?.sos_security?.pin_lock_enabled);
-  if (pinBox && pinInp) {
-    pinInp.value = "";
-    pinBox.classList.toggle("hidden", !pinRequired);
-  }
   let count = 5;
   numEl.textContent = String(count);
   modal.classList.remove("hidden");
@@ -463,11 +282,6 @@ function openProfileModal() {
 
 function openWorkspaceModal() {
   const spaceId = getCurrentSpaceId();
-  if (spaceId.startsWith("USR-")) {
-    openAuthModal();
-    toast("Personal USR-* profiles are strictly private to your account.");
-    return;
-  }
   document.getElementById("ws-join-code").value = spaceId === "DEMO-INDIA" ? "" : spaceId;
   document.getElementById("ws-share-link").value = `${window.location.origin}/?space=${encodeURIComponent(spaceId)}`;
   document.getElementById("workspace-modal").classList.remove("hidden");
@@ -475,30 +289,6 @@ function openWorkspaceModal() {
     const box = document.getElementById("ws-qr-box");
     if (box) box.innerHTML = svg;
   });
-}
-
-function openAuthModal() {
-  const guestPanel = document.getElementById("auth-guest-panel");
-  const signedPanel = document.getElementById("auth-signed-in-panel");
-  const summaryEl = document.getElementById("auth-user-summary");
-  const recBox = document.getElementById("auth-recovery-reveal");
-  const recText = document.getElementById("auth-recovery-code-text");
-
-  if (authUser) {
-    guestPanel.classList.add("hidden");
-    signedPanel.classList.remove("hidden");
-    summaryEl.innerHTML = `User: <strong>${esc(authUser.username)}</strong> (${esc(authUser.display_name)}) • Isolated Vault ID: <code>${esc(authUser.space_id)}</code>`;
-    if (latestRecoveryCode) {
-      recBox.classList.remove("hidden");
-      recText.textContent = latestRecoveryCode;
-    } else {
-      recBox.classList.add("hidden");
-    }
-  } else {
-    guestPanel.classList.remove("hidden");
-    signedPanel.classList.add("hidden");
-  }
-  document.getElementById("auth-modal").classList.remove("hidden");
 }
 
 function setupControls() {
@@ -509,126 +299,6 @@ function setupControls() {
   if (btnSpace) {
     btnSpace.addEventListener("click", openWorkspaceModal);
   }
-  if (btnAuth) {
-    btnAuth.addEventListener("click", openAuthModal);
-  }
-  document.getElementById("btn-close-auth")?.addEventListener("click", () => {
-    document.getElementById("auth-modal").classList.add("hidden");
-  });
-  document.getElementById("btn-close-auth-2")?.addEventListener("click", () => {
-    document.getElementById("auth-modal").classList.add("hidden");
-  });
-
-  const regPassEl = document.getElementById("auth-reg-pass");
-  const pwMeterEl = document.getElementById("auth-pw-meter");
-  if (regPassEl && pwMeterEl) {
-    regPassEl.addEventListener("input", () => {
-      const v = regPassEl.value;
-      const ok = v.length >= 8 && /[A-Za-z]/.test(v) && /[\d\W_]/.test(v);
-      pwMeterEl.textContent = !v
-        ? "Strength: Enter 8+ chars with letters & numbers"
-        : ok
-        ? "Strength: Strong PBKDF2-ready password ✓"
-        : "Strength: Weak — use 8+ chars with letters AND a number/symbol";
-      pwMeterEl.style.color = ok ? "var(--ok)" : "var(--danger)";
-    });
-  }
-
-  document.getElementById("btn-auth-register")?.addEventListener("click", async () => {
-    try {
-      const res = await apiRequest("/api/auth/register", {
-        method: "POST",
-        body: JSON.stringify({
-          username: document.getElementById("auth-reg-user").value.trim(),
-          full_name: document.getElementById("auth-reg-name").value.trim(),
-          password: document.getElementById("auth-reg-pass").value,
-          age: Number(document.getElementById("auth-reg-age").value || 35),
-          blood_group: document.getElementById("auth-reg-blood").value.trim() || "O+",
-          village_or_city: document.getElementById("auth-reg-loc").value.trim() || "India",
-          caregiver_phone: document.getElementById("auth-reg-phone").value.trim(),
-        }),
-      });
-      authUser = res.user;
-      latestRecoveryCode = res.recovery_code || "";
-      setCurrentSpaceId(res.user.space_id);
-      toast("Isolated private profile created! Save your recovery code.");
-      openAuthModal();
-      await refresh();
-    } catch (err) {
-      toast(err.message);
-    }
-  });
-
-  document.getElementById("btn-auth-login")?.addEventListener("click", async () => {
-    try {
-      const res = await apiRequest("/api/auth/login", {
-        method: "POST",
-        body: JSON.stringify({
-          username: document.getElementById("auth-login-user").value.trim(),
-          password: document.getElementById("auth-login-pass").value,
-        }),
-      });
-      authUser = res.user;
-      latestRecoveryCode = "";
-      setCurrentSpaceId(res.user.space_id);
-      document.getElementById("auth-login-pass").value = "";
-      document.getElementById("auth-modal").classList.add("hidden");
-      toast(`Welcome back, ${res.user.display_name}!`);
-      await refresh();
-    } catch (err) {
-      toast(err.message);
-    }
-  });
-
-  document.getElementById("btn-auth-logout")?.addEventListener("click", async () => {
-    const oldSpace = getCurrentSpaceId();
-    try {
-      await apiRequest("/api/auth/logout", { method: "POST", body: "{}" });
-    } catch {
-      // Proceed with local lock even offline
-    }
-    purgePrivateBrowserCache(oldSpace);
-    authUser = null;
-    latestRecoveryCode = "";
-    setCurrentSpaceId("DEMO-INDIA");
-    document.getElementById("auth-modal").classList.add("hidden");
-    toast("Private profile locked & local cache cleared.");
-    await refresh();
-  });
-
-  document.getElementById("btn-auth-recover")?.addEventListener("click", async () => {
-    try {
-      const res = await apiRequest("/api/auth/recover", {
-        method: "POST",
-        body: JSON.stringify({
-          username: document.getElementById("auth-rec-user").value.trim(),
-          recovery_code: document.getElementById("auth-rec-code").value.trim(),
-          new_password: document.getElementById("auth-rec-newpass").value,
-        }),
-      });
-      toast(`Password reset! New recovery code: ${res.recovery_code}`);
-      document.getElementById("auth-rec-newpass").value = "";
-    } catch (err) {
-      toast(err.message);
-    }
-  });
-
-  document.getElementById("btn-auth-chgpw")?.addEventListener("click", async () => {
-    try {
-      const res = await apiRequest("/api/auth/change-password", {
-        method: "POST",
-        body: JSON.stringify({
-          current_password: document.getElementById("auth-chg-cur").value,
-          new_password: document.getElementById("auth-chg-new").value,
-        }),
-      });
-      document.getElementById("auth-chg-cur").value = "";
-      document.getElementById("auth-chg-new").value = "";
-      toast(res.message || "Password updated!");
-    } catch (err) {
-      toast(err.message);
-    }
-  });
   document.getElementById("btn-close-ws").addEventListener("click", () => {
     document.getElementById("workspace-modal").classList.add("hidden");
   });
@@ -676,113 +346,50 @@ function setupControls() {
   });
 
   const btnLang = document.getElementById("btn-lang");
-  const btnTour = document.getElementById("btn-tour");
   const syncLang = () => {
     btnLang.textContent = currentLang === "hi" ? "हिन्दी Active" : "EN / हिन्दी";
     btnLang.classList.toggle("active", currentLang === "hi");
-    if (btnTour) btnTour.textContent = currentLang === "hi" ? "ऐप गाइड" : "Guide Me";
   };
-  const setLang = (lang) => {
-    currentLang = lang === "hi" ? "hi" : "en";
+  syncLang();
+  btnLang.addEventListener("click", () => {
+    currentLang = currentLang === "en" ? "hi" : "en";
     localStorage.setItem("rc_lang", currentLang);
     syncLang();
     renderCurrentView();
-  };
-  syncLang();
-  btnLang.addEventListener("click", () => setLang(currentLang === "en" ? "hi" : "en"));
-  if (btnTour) {
-    btnTour.addEventListener("click", () => startGuidedTour({ getCtx: getTourCtx }));
-  }
+  });
 
   const btnFont = document.getElementById("btn-font");
-  const setFontXl = (enable) => {
-    document.body.classList.toggle("font-xl", Boolean(enable));
-    btnFont.classList.toggle("active", Boolean(enable));
-    localStorage.setItem("rc_font", enable ? "1" : "0");
-  };
-  btnFont.addEventListener("click", () => setFontXl(!document.body.classList.contains("font-xl")));
-  if (localStorage.getItem("rc_font") === "1") setFontXl(true);
+  btnFont.addEventListener("click", () => {
+    document.body.classList.toggle("font-xl");
+    btnFont.classList.toggle("active");
+    localStorage.setItem("rc_font", document.body.classList.contains("font-xl") ? "1" : "0");
+  });
+  if (localStorage.getItem("rc_font") === "1") {
+    document.body.classList.add("font-xl");
+    btnFont.classList.add("active");
+  }
 
   const btnContrast = document.getElementById("btn-contrast");
-  const setContrast = (enable) => {
-    document.body.classList.toggle("high-contrast", Boolean(enable));
-    btnContrast.classList.toggle("active", Boolean(enable));
-    localStorage.setItem("rc_contrast", enable ? "1" : "0");
-  };
-  btnContrast.addEventListener("click", () => setContrast(!document.body.classList.contains("high-contrast")));
-  if (localStorage.getItem("rc_contrast") === "1") setContrast(true);
-
-  const btnRead = document.getElementById("btn-read");
-  const readCurrentScreen = () => {
-    if (!currentBundle) return;
-    const brief = buildWorkspaceSpeechBrief(currentBundle, currentMode, currentLang);
-    speakText(brief, currentLang === "hi" ? "hi-IN" : "en-IN");
-  };
-  onSpeechStateChange((speaking) => {
-    if (!btnRead) return;
-    btnRead.textContent = speaking ? "Stop Reading" : "Read Aloud";
-    btnRead.classList.toggle("active", speaking);
+  btnContrast.addEventListener("click", () => {
+    document.body.classList.toggle("high-contrast");
+    btnContrast.classList.toggle("active");
+    localStorage.setItem("rc_contrast", document.body.classList.contains("high-contrast") ? "1" : "0");
   });
-  btnRead.addEventListener("click", () => {
-    if (isSpeaking()) {
-      stopSpeaking();
-      return;
-    }
-    readCurrentScreen();
+  if (localStorage.getItem("rc_contrast") === "1") {
+    document.body.classList.add("high-contrast");
+    btnContrast.classList.add("active");
+  }
+
+  document.getElementById("btn-read").addEventListener("click", () => {
+    const p = currentBundle?.profile;
+    if (!p) return;
+    speakText(`RakshaCareLink workspace for ${p.full_name}. Blood group ${p.blood_group}. Use Raksha Scam and SOS to check suspicious messages or call 112, or open Clinic to Hospital and Beds for SBAR handoffs and 108 ambulance bed reservation.`);
   });
 
-  initAssistantWidget(() => ({
-    lang: currentLang,
-    mode: currentMode,
-    toast,
-    setMode,
-    refresh,
-    setLang,
-    setFontXl,
-    setContrast,
-    readCurrentScreen,
-    openSosCountdown,
-    openProfileModal,
-    openWorkspaceModal,
-    startGuidedTour: (opts = {}) => startGuidedTour({ getCtx: getTourCtx, ...opts }),
-    maskSosId: (id) => addMaskedId("sos", id),
-    setSiren: (enable) => {
-      if (Boolean(enable) !== isSirenActive()) toggleSiren();
-    },
-    sendHeartbeatNow: () =>
-      sendLiveDevicePing({
-        role: `Senior Phone (${currentBundle?.profile?.full_name || "Patient"})`,
-        status: "Awake & Safe",
-        loc: currentBundle?.profile?.village_or_city || "Home",
-        toast,
-        refresh,
-      }),
-  }));
-
-  document.getElementById("btn-cancel-sos").addEventListener("click", async () => {
-    const pinRequired = Boolean(currentBundle?.sos_security?.pin_lock_enabled);
-    if (!pinRequired) {
-      clearInterval(sosTimer);
-      document.getElementById("sos-modal").classList.add("hidden");
-      toast("SOS cancelled safely.");
-      return;
-    }
-    const pin = document.getElementById("sos-cancel-pin")?.value.trim() || "";
-    try {
-      const res = await apiRequest("/api/sos/cancel-countdown", {
-        method: "POST",
-        body: JSON.stringify({ pin }),
-      });
-      clearInterval(sosTimer);
-      document.getElementById("sos-modal").classList.add("hidden");
-      toast("SOS cancelled safely.");
-      if (res.duress_silent && res.sos_id) {
-        addMaskedId("sos", res.sos_id);
-      }
-      await refresh();
-    } catch (err) {
-      toast(err.message);
-    }
+  document.getElementById("btn-cancel-sos").addEventListener("click", () => {
+    clearInterval(sosTimer);
+    document.getElementById("sos-modal").classList.add("hidden");
+    toast("SOS cancelled safely.");
   });
   document.getElementById("btn-send-sos-now").addEventListener("click", dispatchSos);
 
@@ -833,5 +440,5 @@ function setupControls() {
 setupControls();
 ensureCsrfToken().catch(() => {});
 setMode(currentMode);
-syncAuthSession().then(() => refresh());
+refresh();
 startRealtimeTelemetry();

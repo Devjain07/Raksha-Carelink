@@ -26,9 +26,6 @@ export async function renderMonitorView(container, bundle, ctx) {
   const pings = bundle.telemetry_pings || [];
   const latestPing = pings[0] || null;
   const activeSos = (bundle.sos_events || []).filter((s) => s.active);
-  const duressSos = activeSos.filter((s) => s.duress_triggered);
-  const armedCheckin = (bundle.safety_checkins || []).find((c) => c.status === "ARMED") || null;
-  const pinLocked = Boolean(bundle.sos_security?.pin_lock_enabled);
   const transitRefs = (bundle.referrals || []).filter((r) => ["Referred", "In Transit"].includes(r.status));
   const scamAlerts = (bundle.scam_scans || []).filter((s) => s.verdict === "Scam" && !s.reported_1930);
   const redVitals = (bundle.recovery_vitals || []).filter((v) => v.escalation_zone === "RED");
@@ -63,45 +60,18 @@ export async function renderMonitorView(container, bundle, ctx) {
     </section>
 
     ${
-      duressSos.length > 0
-        ? `
-      <div class="duress-banner">
-        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.75rem;">
-          <div>
-            <strong>COERCION / SILENT DURESS PIN ALERT (${duressSos.length})</strong>
-            <div style="font-size:0.9rem;margin-top:0.2rem;">
-              Elder entered a <strong>Duress Trap PIN</strong> (${esc(duressSos[0].trigger_source)}). Victim screen shows "All Clear" — call 112 or contact family safely WITHOUT tipping off the coercer!
-            </div>
-            <div style="font-size:0.84rem;margin-top:0.2rem;"><code>${esc(duressSos[0].sms_payload)}</code></div>
-          </div>
-          <button class="btn btn-outline resolve-sos-btn" style="background:#fff;color:#7f1d1d;" data-sos-id="${esc(duressSos[0].id)}" type="button">Guardian Resolve (Safe-PIN)</button>
-        </div>
-      </div>
-    `
-        : ""
-    }
-
-    ${
-      activeSos.length > 0 && duressSos.length === 0
+      activeSos.length > 0
         ? `
       <div class="alert-banner danger">
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.75rem;">
           <div>
-            <strong>ACTIVE EMERGENCY SOS DETECTED (${activeSos.length}) ${activeSos[0].silent_mode ? "• SILENT COVERT" : ""}</strong>
+            <strong>ACTIVE EMERGENCY SOS DETECTED (${activeSos.length})</strong>
             <div style="font-size:0.9rem;margin-top:0.2rem;">${esc(activeSos[0].sms_payload)}</div>
           </div>
           <button class="btn btn-dark resolve-sos-btn" data-sos-id="${esc(activeSos[0].id)}" type="button">Mark SOS Safe / Resolved</button>
         </div>
       </div>
     `
-        : ""
-    }
-
-    ${
-      armedCheckin
-        ? `<div class="alert-banner warn">
-            <strong>DEAD-MAN SAFETY WATCH ARMED:</strong> ${esc(armedCheckin.label)} — Expires ${esc(armedCheckin.expires_at.replace("T", " ").slice(0, 19))} UTC
-          </div>`
         : ""
     }
 
@@ -329,21 +299,12 @@ export async function renderMonitorView(container, bundle, ctx) {
 
   container.querySelectorAll(".resolve-sos-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      let pin = "";
-      if (pinLocked) {
-        pin = window.prompt("Enter Family Safe-PIN to resolve active SOS:") || "";
-        if (!pin) return;
-      }
-      try {
-        await apiRequest("/api/sos/resolve", {
-          method: "POST",
-          body: JSON.stringify({ id: Number(btn.getAttribute("data-sos-id")), pin }),
-        });
-        ctx.toast("SOS marked safe & resolved.");
-        await ctx.refresh();
-      } catch (err) {
-        ctx.toast(err.message);
-      }
+      await apiRequest("/api/sos/resolve", {
+        method: "POST",
+        body: JSON.stringify({ id: Number(btn.getAttribute("data-sos-id")) }),
+      });
+      ctx.toast("SOS marked safe & resolved.");
+      await ctx.refresh();
     });
   });
 

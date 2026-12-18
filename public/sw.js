@@ -1,4 +1,4 @@
-const CACHE_NAME = "rakshacarelink-v10";
+const CACHE_NAME = "rakshacarelink-v5";
 const SHELL = [
   "/",
   "/index.html",
@@ -11,8 +11,6 @@ const SHELL = [
   "/js/standalone_engine.js",
   "/js/graphics.js",
   "/js/voice.js",
-  "/js/tour_guide.js",
-  "/js/assistant_view.js",
   "/js/home_view.js",
   "/js/monitor_view.js",
   "/js/raksha_view.js",

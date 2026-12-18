@@ -66,33 +66,30 @@ export async function renderSecurityView(container, bundle, ctx) {
 
     <div class="grid-3" style="margin-bottom:1rem;">
       <div class="card">
-        <span class="badge badge-ok">11-CATEGORY FIREWALL</span>
-        <h3 class="card-title" style="margin-top:0.35rem;">WAF &amp; Anti-Malware Shield</h3>
+        <span class="badge badge-ok">ACTIVE FIREWALL</span>
+        <h3 class="card-title" style="margin-top:0.35rem;">Web Application Firewall</h3>
         <div class="muted">${statusData.waf_categories.map(esc).join(" • ")}</div>
       </div>
       <div class="card">
-        <span class="badge badge-ok">ANTI-IDOR ISOLATED</span>
-        <h3 class="card-title" style="margin-top:0.35rem;">CSP + CSRF + Profile Isolation</h3>
-        <div class="muted">${esc(statusData.csrf_protection)} • ${esc(statusData.profile_isolation || "PBKDF2-SHA256 + HttpOnly Session")}</div>
+        <span class="badge badge-ok">ENFORCED</span>
+        <h3 class="card-title" style="margin-top:0.35rem;">CSP + Anti-Clickjacking + CSRF</h3>
+        <div class="muted">${esc(statusData.csrf_protection)} • Strict <code>script-src 'self'</code></div>
       </div>
       <div class="card">
-        <span class="badge badge-ok">ADAPTIVE QUARANTINE</span>
-        <h3 class="card-title" style="margin-top:0.35rem;">Rate Limiter &amp; IP Auto-Ban</h3>
-        <div class="muted">${esc(statusData.rate_limiter.general_per_min)}/min API • ${esc(statusData.rate_limiter.sensitive_per_min)}/min Sensitive • ${esc(statusData.rate_limiter.auth_per_min || 12)}/min Auth • Auto-quarantine after ${esc(statusData.rate_limiter.quarantine_threshold || 10)} strikes</div>
+        <span class="badge badge-ok">SLIDING WINDOW</span>
+        <h3 class="card-title" style="margin-top:0.35rem;">Brute-Force Rate Limiter</h3>
+        <div class="muted">${esc(statusData.rate_limiter.general_per_min)}/min API • ${esc(statusData.rate_limiter.sensitive_per_min)}/min Sensitive</div>
       </div>
     </div>
 
     <div class="grid-2">
       <section class="card">
-        <h2 class="card-title">Live WAF, Virus Guard &amp; Anti-IDOR Simulator</h2>
-        <p class="muted">Fire real simulated attack or malware payloads at the server to verify live blocking (<code>HTTP 403</code>) and tamper-evident audit logging.</p>
+        <h2 class="card-title">Live WAF &amp; CSRF Self-Test Simulator</h2>
+        <p class="muted">Fire real simulated attack payloads at the server to verify live blocking (<code>HTTP 403</code>) and tamper-evident audit logging.</p>
         <div class="form-inline" style="margin-bottom:0.75rem;">
           <button class="btn btn-danger" data-attack="sqli" type="button">Test SQL Injection</button>
           <button class="btn btn-danger" data-attack="xss" type="button">Test XSS Script</button>
           <button class="btn btn-warn" data-attack="traversal" type="button">Test Path Traversal</button>
-          <button class="btn btn-warn" data-attack="ssrf" type="button">Test SSRF / Proto</button>
-          <button class="btn btn-danger" data-attack="malware" type="button">Test Fake SVG Virus</button>
-          <button class="btn btn-dark" data-attack="idor" type="button">Test Cross-Profile IDOR</button>
           <button class="btn btn-dark" data-attack="csrf" type="button">Test Forged CSRF POST</button>
         </div>
         <div id="waf-sim-result"></div>
@@ -185,21 +182,6 @@ export async function renderSecurityView(container, bundle, ctx) {
           });
         } else if (kind === "traversal") {
           await apiRequest("/api/referrals/lookup?token=../../etc/passwd");
-        } else if (kind === "ssrf") {
-          await apiRequest("/api/scams/classify", {
-            method: "POST",
-            body: JSON.stringify({ content: "http://169.254.169.254/latest/meta-data" }),
-          });
-        } else if (kind === "malware") {
-          await apiRequest("/api/scams/classify", {
-            method: "POST",
-            body: JSON.stringify({
-              content: "Suspicious image test",
-              screenshot_preview: "data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+PC9zdmc+",
-            }),
-          });
-        } else if (kind === "idor") {
-          await apiRequest("/api/bundle?space=USR-DEADBEEF0001", { spaceId: "USR-DEADBEEF0001" });
         } else if (kind === "csrf") {
           await apiRequest("/api/profile", {
             method: "PATCH",

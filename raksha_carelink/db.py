@@ -15,15 +15,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-from .engines import build_sos_sms_payload, normalize_threat_indicator
-from .security import (
-    compute_audit_hash,
-    compute_evidence_seal,
-    compute_sos_verification,
-    hash_pin,
-    validate_pin_format,
-    verify_pin,
-)
+from .security import compute_audit_hash
 
 DEFAULT_DB_PATH = (
     Path("/tmp/raksha_carelink.db")
@@ -148,11 +140,6 @@ class Database:
             if sync_cloud and committed and self._kv_url and self._kv_token:
                 self.cloud_push()
 
-    def _ensure_column(self, conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
-        cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
-        if column not in cols:
-            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
-
     def init_schema(self) -> None:
         with self.connect() as conn:
             conn.executescript(
@@ -190,61 +177,19 @@ class Database:
                     reported_1930 INTEGER NOT NULL DEFAULT 0,
                     cyber_ack_number TEXT NOT NULL DEFAULT '',
                     upi_utr TEXT NOT NULL DEFAULT '',
-                    evidence_hash TEXT NOT NULL DEFAULT '',
-                    safe_hold_locked INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL
                 );
 
                 CREATE TABLE IF NOT EXISTS sos_events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    sos_ref TEXT NOT NULL DEFAULT '',
                     trigger_source TEXT NOT NULL,
                     latitude REAL,
                     longitude REAL,
                     location_label TEXT NOT NULL,
                     sms_payload TEXT NOT NULL,
-                    verification_hash TEXT NOT NULL DEFAULT '',
-                    silent_mode INTEGER NOT NULL DEFAULT 0,
-                    duress_triggered INTEGER NOT NULL DEFAULT 0,
-                    redact_medical INTEGER NOT NULL DEFAULT 0,
-                    resolution_mode TEXT NOT NULL DEFAULT '',
                     active INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL,
                     resolved_at TEXT NOT NULL DEFAULT ''
-                );
-
-                CREATE TABLE IF NOT EXISTS threat_blocklist (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    indicator_type TEXT NOT NULL,
-                    indicator_value TEXT NOT NULL,
-                    normalized_value TEXT NOT NULL UNIQUE,
-                    reason TEXT NOT NULL DEFAULT '',
-                    added_by TEXT NOT NULL DEFAULT 'Citizen',
-                    created_at TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS sos_security (
-                    id INTEGER PRIMARY KEY CHECK (id = 1),
-                    pin_lock_enabled INTEGER NOT NULL DEFAULT 0,
-                    salt TEXT NOT NULL DEFAULT '',
-                    safe_pin_hash TEXT NOT NULL DEFAULT '',
-                    duress_pin_hash TEXT NOT NULL DEFAULT '',
-                    failed_attempts INTEGER NOT NULL DEFAULT 0,
-                    locked_until TEXT NOT NULL DEFAULT '',
-                    silent_default INTEGER NOT NULL DEFAULT 0,
-                    redact_medical_sms INTEGER NOT NULL DEFAULT 0,
-                    updated_at TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS safety_checkins (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    label TEXT NOT NULL,
-                    duration_seconds INTEGER NOT NULL,
-                    expires_at TEXT NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'ARMED',
-                    sos_event_id INTEGER,
-                    created_at TEXT NOT NULL,
-                    completed_at TEXT NOT NULL DEFAULT ''
                 );
 
                 CREATE TABLE IF NOT EXISTS hospital_beds (
@@ -382,24 +327,6 @@ class Database:
                 );
                 """
             )
-            # Safe schema migrations for existing SQLite files / Upstash snapshots
-            self._ensure_column(conn, "scam_scans", "evidence_hash", "TEXT NOT NULL DEFAULT ''")
-            self._ensure_column(conn, "scam_scans", "safe_hold_locked", "INTEGER NOT NULL DEFAULT 0")
-            self._ensure_column(conn, "sos_events", "sos_ref", "TEXT NOT NULL DEFAULT ''")
-            self._ensure_column(conn, "sos_events", "verification_hash", "TEXT NOT NULL DEFAULT ''")
-            self._ensure_column(conn, "sos_events", "silent_mode", "INTEGER NOT NULL DEFAULT 0")
-            self._ensure_column(conn, "sos_events", "duress_triggered", "INTEGER NOT NULL DEFAULT 0")
-            self._ensure_column(conn, "sos_events", "redact_medical", "INTEGER NOT NULL DEFAULT 0")
-            self._ensure_column(conn, "sos_events", "resolution_mode", "TEXT NOT NULL DEFAULT ''")
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO sos_security (
-                    id, pin_lock_enabled, salt, safe_pin_hash, duress_pin_hash,
-                    failed_attempts, locked_until, silent_default, redact_medical_sms, updated_at
-                ) VALUES (1, 0, '', '', '', 0, '', 0, 0, ?)
-                """,
-                (utc_now_iso(),),
-            )
 
     def seed_if_empty(self) -> None:
         seeded = False
@@ -414,9 +341,6 @@ class Database:
     def reset_demo_data(self) -> None:
         with self.connect(sync_cloud=True) as conn:
             for table in (
-                "safety_checkins",
-                "sos_security",
-                "threat_blocklist",
                 "telemetry_pings",
                 "audit_logs",
                 "recovery_vitals",
@@ -432,74 +356,6 @@ class Database:
             ):
                 conn.execute(f"DELETE FROM {table}")
             self._insert_seed_data(conn)
-
-    def initialize_private_user_profile(self, profile_data: dict[str, Any]) -> None:
-        """Isolate a private user's personal database by replacing demo PII/records with their own clean profile."""
-        now = utc_now_iso()
-        full_name = str(profile_data.get("full_name", "Private User")).strip() or "Private User"
-        age = max(1, min(120, int(profile_data.get("age") or 35)))
-        gender = str(profile_data.get("gender", "Other")).strip() or "Other"
-        blood_group = str(profile_data.get("blood_group", "O+")).strip() or "O+"
-        abha_id = str(profile_data.get("abha_id", "")).strip() or "Pending ABHA Link"
-        loc = str(profile_data.get("village_or_city", "India")).strip() or "India"
-        allergies = profile_data.get("allergies") or ["None reported"]
-        if isinstance(allergies, str):
-            allergies = [a.strip() for a in allergies.split(",") if a.strip()] or ["None reported"]
-        conditions = profile_data.get("chronic_conditions") or ["None reported"]
-        if isinstance(conditions, str):
-            conditions = [c.strip() for c in conditions.split(",") if c.strip()] or ["None reported"]
-        contact_name = str(profile_data.get("caregiver_name", "Trusted Contact")).strip() or "Trusted Contact"
-        contact_phone = str(profile_data.get("caregiver_phone", "")).strip() or "Not set"
-        contacts = [{"name": contact_name, "relation": "Primary Trusted Contact", "phone": contact_phone}]
-        note = str(profile_data.get("emergency_note", f"Private encrypted health workspace for {full_name}.")).strip()
-
-        with self.connect(sync_cloud=True) as conn:
-            for table in (
-                "safety_checkins",
-                "threat_blocklist",
-                "telemetry_pings",
-                "audit_logs",
-                "recovery_vitals",
-                "recovery_logs",
-                "recovery_plans",
-                "caregiver_members",
-                "bed_reservations",
-                "referrals",
-                "sos_events",
-                "scam_scans",
-            ):
-                conn.execute(f"DELETE FROM {table}")
-
-            conn.execute(
-                """
-                UPDATE citizen_profile
-                SET full_name = ?, age = ?, gender = ?, blood_group = ?, abha_id = ?,
-                    village_or_city = ?, allergies_json = ?, chronic_conditions_json = ?,
-                    trusted_contacts_json = ?, emergency_note = ?, updated_at = ?
-                WHERE id = 1
-                """,
-                (
-                    full_name,
-                    age,
-                    gender,
-                    blood_group,
-                    abha_id,
-                    loc,
-                    json.dumps(allergies),
-                    json.dumps(conditions),
-                    json.dumps(contacts),
-                    note,
-                    now,
-                ),
-            )
-            conn.execute(
-                """
-                INSERT INTO caregiver_members (name, relation, tier_level, phone, created_at)
-                VALUES (?, ?, 3, ?, ?)
-                """,
-                (contact_name, "Primary Care Manager", contact_phone, now),
-            )
-            self._append_audit_conn(conn, "PROFILE_ISOLATION", "INIT_PRIVATE_PROFILE", self.space_id, "owner", "OK")
 
     def _append_audit_conn(
         self,
@@ -580,9 +436,8 @@ class Database:
             INSERT INTO scam_scans (
                 case_id, input_type, content, extracted_url, screenshot_preview, verdict,
                 risk_score, indicators_json, plain_explanation, hindi_explanation,
-                report_1930_summary, case_status, reported_1930, cyber_ack_number, upi_utr,
-                evidence_hash, safe_hold_locked, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                report_1930_summary, case_status, reported_1930, cyber_ack_number, upi_utr, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 (
@@ -597,19 +452,10 @@ class Database:
                     "SCAM DETECTED: Official ABHA or Ayushman Bharat portals NEVER send .xyz links threatening cancellation in 2 hours.",
                     "सावधान (धोखाधड़ी): सरकारी आयुष्मान या बैंक पोर्टल कभी भी ऐसे नकली .xyz लिंक भेजकर 2 घंटे में कार्ड बंद करने की धमकी नहीं देते।",
                     "Case RKS-4091 | Fake ABHA/PM-JAY KYC Link (http://abha-kyc-verify.xyz/claim). Report to 1930 / Chakshu immediately.",
-                    "Safe-Hold Locked",
+                    "Safe-Hold Alerted",
                     0,
                     "",
                     "",
-                    compute_evidence_seal(
-                        "RKS-4091",
-                        utc_now_iso(-180),
-                        "WhatsApp Link",
-                        "http://abha-kyc-verify.xyz/claim",
-                        94,
-                        "PM-JAY Ayushman Health Card KYC pending!",
-                    ),
-                    1,
                     utc_now_iso(-180),
                 ),
                 (
@@ -628,37 +474,9 @@ class Database:
                     0,
                     "",
                     "",
-                    compute_evidence_seal("RKS-4088", utc_now_iso(-420), "SMS", "", 6, "District Hospital OPD reminder"),
-                    0,
                     utc_now_iso(-420),
                 ),
             ],
-        )
-
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO sos_security (
-                id, pin_lock_enabled, salt, safe_pin_hash, duress_pin_hash,
-                failed_attempts, locked_until, silent_default, redact_medical_sms, updated_at
-            ) VALUES (1, 0, '', '', '', 0, '', 0, 0, ?)
-            """,
-            (now,),
-        )
-
-        conn.execute(
-            """
-            INSERT OR IGNORE INTO threat_blocklist (
-                indicator_type, indicator_value, normalized_value, reason, added_by, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (
-                "Domain / URL",
-                "abha-kyc-verify.xyz",
-                "abha-kyc-verify.xyz",
-                "Known fake Ayushman ABHA phishing domain (Case RKS-4091)",
-                "Raksha Shield Seed",
-                now,
-            ),
         )
 
         hospitals = [
@@ -898,10 +716,7 @@ class Database:
     def get_bundle(self) -> dict[str, Any]:
         if self._kv_url and self._kv_token:
             self.cloud_pull()
-        expired_triggered = False
         with self.connect() as conn:
-            if self._evaluate_expired_checkins_conn(conn):
-                expired_triggered = True
             profile_row = dict(conn.execute("SELECT * FROM citizen_profile WHERE id = 1").fetchone())
             profile_row["allergies"] = json.loads(profile_row.pop("allergies_json"))
             profile_row["chronic_conditions"] = json.loads(profile_row.pop("chronic_conditions_json"))
@@ -914,9 +729,6 @@ class Database:
                 scam_scans.append(item)
 
             sos_events = [dict(r) for r in conn.execute("SELECT * FROM sos_events ORDER BY id DESC LIMIT 10").fetchall()]
-            threat_blocklist = [dict(r) for r in conn.execute("SELECT * FROM threat_blocklist ORDER BY id DESC LIMIT 50").fetchall()]
-            sos_security = self._public_sos_security_conn(conn)
-            safety_checkins = [dict(r) for r in conn.execute("SELECT * FROM safety_checkins ORDER BY id DESC LIMIT 10").fetchall()]
 
             hospital_beds = []
             for r in conn.execute("SELECT * FROM hospital_beds ORDER BY distance_km ASC").fetchall():
@@ -947,18 +759,12 @@ class Database:
             audit_logs = [dict(r) for r in conn.execute("SELECT * FROM audit_logs ORDER BY id DESC LIMIT 30").fetchall()]
             telemetry = [dict(r) for r in conn.execute("SELECT * FROM telemetry_pings ORDER BY id DESC LIMIT 12").fetchall()]
 
-        if expired_triggered and self._kv_url and self._kv_token:
-            self.cloud_push()
-
         return {
             "workspace_id": self.space_id,
             "cloud_kv_configured": bool(self._kv_url and self._kv_token),
             "profile": profile_row,
             "scam_scans": scam_scans,
             "sos_events": sos_events,
-            "threat_blocklist": threat_blocklist,
-            "sos_security": sos_security,
-            "safety_checkins": safety_checkins,
             "hospital_beds": hospital_beds,
             "bed_reservations": bed_reservations,
             "referrals": referrals,
@@ -1008,31 +814,14 @@ class Database:
             case_id = f"RKS-{secrets.randbelow(9000) + 1000}"
             while conn.execute("SELECT id FROM scam_scans WHERE case_id = ?", (case_id,)).fetchone():
                 case_id = f"RKS-{secrets.randbelow(9000) + 1000}"
-            safe_hold = 1 if scan["verdict"] == "Scam" else 0
-            case_status = "Safe-Hold Locked" if scan["verdict"] == "Scam" else ("Pending Verify" if scan["verdict"] == "Verify" else "Closed Safe")
-            evidence_hash = compute_evidence_seal(
-                case_id,
-                now,
-                scan["input_type"],
-                scan["extracted_url"],
-                int(scan["risk_score"]),
-                scan["content"],
-            )
-            summary = scan["report_1930_summary"].replace("1930 / Chakshu Incident Draft", f"Case {case_id} | 1930 / Chakshu Draft")
-            if "Seal:" not in summary:
-                summary += f" | Seal: {evidence_hash[:16]}"
-            scan["evidence_hash"] = evidence_hash
-            scan["safe_hold_locked"] = safe_hold
-            scan["case_status"] = case_status
-            scan["report_1930_summary"] = summary
+            case_status = "Safe-Hold Alerted" if scan["verdict"] == "Scam" else ("Pending Verify" if scan["verdict"] == "Verify" else "Closed Safe")
             cur = conn.execute(
                 """
                 INSERT INTO scam_scans (
                     case_id, input_type, content, extracted_url, screenshot_preview, verdict,
                     risk_score, indicators_json, plain_explanation, hindi_explanation,
-                    report_1930_summary, case_status, reported_1930, cyber_ack_number, upi_utr,
-                    evidence_hash, safe_hold_locked, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', '', ?, ?, ?)
+                    report_1930_summary, case_status, reported_1930, cyber_ack_number, upi_utr, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', '', ?)
                 """,
                 (
                     case_id,
@@ -1045,10 +834,8 @@ class Database:
                     json.dumps(scan["indicators"]),
                     scan["plain_explanation"],
                     scan["hindi_explanation"],
-                    summary,
+                    scan["report_1930_summary"].replace("1930 / Chakshu Incident Draft", f"Case {case_id} | 1930 / Chakshu Draft"),
                     case_status,
-                    evidence_hash,
-                    safe_hold,
                     now,
                 ),
             )
@@ -1068,469 +855,23 @@ class Database:
             )
             return cur.rowcount > 0
 
-    def release_scam_safe_hold(self, scan_id: int, pin: str = "", client_ip: str = "127.0.0.1") -> dict[str, Any]:
+    def create_sos(self, trigger_source: str, lat: float | None, lon: float | None, location_label: str, sms_payload: str) -> int:
         now = utc_now_iso()
-        with self.connect(sync_cloud=True) as conn:
-            row = conn.execute("SELECT * FROM scam_scans WHERE id = ?", (scan_id,)).fetchone()
-            if row is None:
-                return {"ok": False, "status": 404, "error": "Scam scan record not found"}
-            pin_res = self._verify_pin_conn(conn, pin, client_ip, "RELEASE_SCAM_SAFE_HOLD")
-            if not pin_res["allowed"]:
-                return {"ok": False, "status": 429 if pin_res.get("locked") else 403, "error": pin_res["error"]}
-            if pin_res["mode"] == "DURESS_PIN":
-                sos_id = self._insert_duress_sos_conn(
-                    conn,
-                    f"Coerced Scam Safe-Hold Override ({row['case_id']})",
-                    client_ip,
-                )
-                return {
-                    "ok": True,
-                    "released": True,
-                    "masked_safe": True,
-                    "duress_silent": True,
-                    "sos_id": sos_id,
-                }
-            conn.execute(
-                "UPDATE scam_scans SET safe_hold_locked = 0, case_status = 'Guardian Reviewed' WHERE id = ?",
-                (scan_id,),
-            )
-            self._append_audit_conn(conn, "GUARDIAN_PIN", "RELEASE_SCAM_SAFE_HOLD", row["case_id"], client_ip, "RELEASED")
-            return {"ok": True, "released": True, "masked_safe": False, "duress_silent": False, "timestamp": now}
-
-    def get_blocklist(self) -> list[dict[str, Any]]:
-        with self.connect() as conn:
-            return [dict(r) for r in conn.execute("SELECT * FROM threat_blocklist ORDER BY id DESC LIMIT 100").fetchall()]
-
-    def add_blocklist_item(
-        self,
-        indicator_type: str,
-        indicator_value: str,
-        reason: str = "",
-        added_by: str = "Citizen",
-    ) -> dict[str, Any]:
-        clean_val = str(indicator_value or "").strip()
-        norm_val = normalize_threat_indicator(clean_val)
-        now = utc_now_iso()
-        with self.connect(sync_cloud=True) as conn:
-            existing = conn.execute("SELECT * FROM threat_blocklist WHERE normalized_value = ?", (norm_val,)).fetchone()
-            if existing:
-                return dict(existing)
-            cur = conn.execute(
-                """
-                INSERT INTO threat_blocklist (indicator_type, indicator_value, normalized_value, reason, added_by, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (indicator_type.strip() or "Threat Indicator", clean_val, norm_val, reason.strip() or "User quarantined threat", added_by.strip() or "Citizen", now),
-            )
-            row = conn.execute("SELECT * FROM threat_blocklist WHERE id = ?", (int(cur.lastrowid),)).fetchone()
-            return dict(row)
-
-    def remove_blocklist_item(self, item_id: int, pin: str = "", client_ip: str = "127.0.0.1") -> dict[str, Any]:
-        with self.connect(sync_cloud=True) as conn:
-            pin_res = self._verify_pin_conn(conn, pin, client_ip, "REMOVE_BLOCKLIST_ITEM")
-            if not pin_res["allowed"]:
-                return {"ok": False, "status": 429 if pin_res.get("locked") else 403, "error": pin_res["error"]}
-            cur = conn.execute("DELETE FROM threat_blocklist WHERE id = ?", (item_id,))
-            if cur.rowcount == 0:
-                return {"ok": False, "status": 404, "error": "Blocklist entry not found"}
-            return {"ok": True, "removed": True}
-
-    def _public_sos_security_conn(self, conn: sqlite3.Connection) -> dict[str, Any]:
-        row = conn.execute("SELECT * FROM sos_security WHERE id = 1").fetchone()
-        if row is None:
-            return {
-                "pin_lock_enabled": False,
-                "has_safe_pin": False,
-                "has_duress_pin": False,
-                "failed_attempts": 0,
-                "locked_until": "",
-                "is_locked": False,
-                "silent_default": False,
-                "redact_medical_sms": False,
-            }
-        locked_until = str(row["locked_until"] or "")
-        is_locked = False
-        if locked_until:
-            try:
-                is_locked = datetime.fromisoformat(locked_until) > datetime.now(timezone.utc)
-            except ValueError:
-                is_locked = False
-        return {
-            "pin_lock_enabled": bool(row["pin_lock_enabled"]),
-            "has_safe_pin": bool(row["safe_pin_hash"]),
-            "has_duress_pin": bool(row["duress_pin_hash"]),
-            "failed_attempts": int(row["failed_attempts"] or 0),
-            "locked_until": locked_until,
-            "is_locked": is_locked,
-            "silent_default": bool(row["silent_default"]),
-            "redact_medical_sms": bool(row["redact_medical_sms"]),
-        }
-
-    def get_sos_security_public(self) -> dict[str, Any]:
-        with self.connect() as conn:
-            return self._public_sos_security_conn(conn)
-
-    def _verify_pin_conn(
-        self,
-        conn: sqlite3.Connection,
-        pin: str,
-        client_ip: str = "127.0.0.1",
-        action_ctx: str = "SOS_PIN_CHECK",
-    ) -> dict[str, Any]:
-        row = conn.execute("SELECT * FROM sos_security WHERE id = 1").fetchone()
-        if row is None or not row["pin_lock_enabled"] or not row["safe_pin_hash"]:
-            return {"allowed": True, "mode": "NO_PIN_REQUIRED"}
-
-        now_dt = datetime.now(timezone.utc)
-        locked_until = str(row["locked_until"] or "")
-        if locked_until:
-            try:
-                if datetime.fromisoformat(locked_until) > now_dt:
-                    return {
-                        "allowed": False,
-                        "locked": True,
-                        "error": "PIN verification temporarily locked due to repeated failures. Wait 60 seconds.",
-                    }
-            except ValueError:
-                pass
-
-        clean_pin = str(pin or "").strip()
-        if not clean_pin:
-            return {"allowed": False, "locked": False, "error": "Family Safe-PIN is required for this security action."}
-
-        if verify_pin(clean_pin, row["salt"], row["safe_pin_hash"]):
-            conn.execute("UPDATE sos_security SET failed_attempts = 0, locked_until = '' WHERE id = 1")
-            return {"allowed": True, "mode": "SAFE_PIN"}
-
-        d_hash = str(row["duress_pin_hash"] or "")
-        if ":" in d_hash:
-            d_salt, d_digest = d_hash.split(":", 1)
-            if verify_pin(clean_pin, d_salt, d_digest):
-                conn.execute("UPDATE sos_security SET failed_attempts = 0, locked_until = '' WHERE id = 1")
-                return {"allowed": True, "mode": "DURESS_PIN"}
-
-        fails = int(row["failed_attempts"] or 0) + 1
-        new_lock = utc_now_iso(1) if fails >= 5 else ""
-        conn.execute(
-            "UPDATE sos_security SET failed_attempts = ?, locked_until = ? WHERE id = 1",
-            (fails, new_lock),
-        )
-        self._append_audit_conn(
-            conn,
-            "SOS_PIN_GUARD",
-            f"{action_ctx}_FAIL",
-            f"attempt_{fails}",
-            client_ip,
-            "LOCKED_60S" if fails >= 5 else "403_PIN_MISMATCH",
-        )
-        return {
-            "allowed": False,
-            "locked": fails >= 5,
-            "failed_attempts": fails,
-            "error": "Incorrect Safe-PIN. Cooldown lockout activated for 60s." if fails >= 5 else f"Incorrect Safe-PIN ({fails}/5 attempts).",
-        }
-
-    def update_sos_security(self, data: dict[str, Any], client_ip: str = "127.0.0.1") -> tuple[bool, str, int, dict[str, Any]]:
-        now = utc_now_iso()
-        with self.connect(sync_cloud=True) as conn:
-            row = conn.execute("SELECT * FROM sos_security WHERE id = 1").fetchone()
-            if row["pin_lock_enabled"] and row["safe_pin_hash"]:
-                check = self._verify_pin_conn(conn, str(data.get("current_pin", "")), client_ip, "UPDATE_SOS_POLICY")
-                if not check["allowed"]:
-                    return False, check["error"], 429 if check.get("locked") else 403, self._public_sos_security_conn(conn)
-                if check["mode"] == "DURESS_PIN":
-                    return False, "Current Safe-PIN is incorrect.", 403, self._public_sos_security_conn(conn)
-
-            salt = str(row["salt"] or "")
-            safe_hash = str(row["safe_pin_hash"] or "")
-            duress_stored = str(row["duress_pin_hash"] or "")
-
-            new_safe = str(data.get("safe_pin", "")).strip()
-            new_duress = str(data.get("duress_pin", "")).strip()
-            clear_duress = bool(data.get("clear_duress", False))
-
-            if new_safe:
-                ok, res_pin = validate_pin_format(new_safe)
-                if not ok:
-                    return False, res_pin, 400, self._public_sos_security_conn(conn)
-                new_safe = res_pin
-
-            if new_duress:
-                ok, res_dpin = validate_pin_format(new_duress)
-                if not ok:
-                    return False, f"Duress {res_dpin}", 400, self._public_sos_security_conn(conn)
-                new_duress = res_dpin
-
-            if new_safe and new_duress and new_safe == new_duress:
-                return False, "Duress PIN must be different from Safe-PIN.", 400, self._public_sos_security_conn(conn)
-            if new_safe and not new_duress and ":" in duress_stored:
-                d_salt, d_digest = duress_stored.split(":", 1)
-                if verify_pin(new_safe, d_salt, d_digest):
-                    return False, "Safe-PIN cannot match the existing Duress PIN.", 400, self._public_sos_security_conn(conn)
-            if new_duress and not new_safe and safe_hash and verify_pin(new_duress, salt, safe_hash):
-                return False, "Duress PIN must be different from Safe-PIN.", 400, self._public_sos_security_conn(conn)
-
-            if new_safe:
-                salt, safe_hash = hash_pin(new_safe)
-            if clear_duress:
-                duress_stored = ""
-            elif new_duress:
-                d_salt, d_digest = hash_pin(new_duress)
-                duress_stored = f"{d_salt}:{d_digest}"
-
-            pin_lock_enabled = bool(data.get("pin_lock_enabled", bool(row["pin_lock_enabled"])))
-            if pin_lock_enabled and not safe_hash:
-                return False, "Set a 4-8 digit Safe-PIN before enabling PIN Lock.", 400, self._public_sos_security_conn(conn)
-
-            silent_default = bool(data.get("silent_default", bool(row["silent_default"])))
-            redact_medical_sms = bool(data.get("redact_medical_sms", bool(row["redact_medical_sms"])))
-
-            conn.execute(
-                """
-                UPDATE sos_security
-                SET pin_lock_enabled = ?, salt = ?, safe_pin_hash = ?, duress_pin_hash = ?,
-                    failed_attempts = 0, locked_until = '', silent_default = ?, redact_medical_sms = ?, updated_at = ?
-                WHERE id = 1
-                """,
-                (
-                    1 if pin_lock_enabled else 0,
-                    salt,
-                    safe_hash,
-                    duress_stored,
-                    1 if silent_default else 0,
-                    1 if redact_medical_sms else 0,
-                    now,
-                ),
-            )
-            self._append_audit_conn(
-                conn,
-                "SOS_VAULT",
-                "UPDATE_SOS_SECURITY_POLICY",
-                f"pin_lock={pin_lock_enabled},duress={bool(duress_stored)}",
-                client_ip,
-                "OK",
-            )
-            return True, "SOS Security Policy updated.", 200, self._public_sos_security_conn(conn)
-
-    def _insert_duress_sos_conn(
-        self,
-        conn: sqlite3.Connection,
-        source: str,
-        client_ip: str = "127.0.0.1",
-        lat: float | None = None,
-        lon: float | None = None,
-    ) -> int:
-        now = utc_now_iso()
-        prof = dict(conn.execute("SELECT * FROM citizen_profile WHERE id = 1").fetchone())
-        prof["allergies"] = json.loads(prof.pop("allergies_json"))
-        sec = conn.execute("SELECT redact_medical_sms FROM sos_security WHERE id = 1").fetchone()
-        redact = bool(sec and sec["redact_medical_sms"])
-        sos_ref = f"SOS-{secrets.token_hex(2).upper()}"
-        sms_payload = build_sos_sms_payload(
-            prof,
-            f"DURESS COERCION ALERT @ {prof['village_or_city']}",
-            lat,
-            lon,
-            redact_medical=redact,
-            sos_ref=sos_ref,
-        )
-        vhash = compute_sos_verification(sos_ref, now, sms_payload)
-        cur = conn.execute(
-            """
-            INSERT INTO sos_events (
-                sos_ref, trigger_source, latitude, longitude, location_label, sms_payload,
-                verification_hash, silent_mode, duress_triggered, redact_medical, active, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, ?, 1, ?)
-            """,
-            (sos_ref, source, lat, lon, prof["village_or_city"], sms_payload, vhash, 1 if redact else 0, now),
-        )
-        self._append_audit_conn(conn, "DURESS_GUARD", "SILENT_COERCION_SOS", sos_ref, client_ip, "DURESS_ACTIVE")
-        return int(cur.lastrowid)
-
-    def trigger_duress_countdown_cancel(
-        self,
-        pin: str,
-        lat: float | None = None,
-        lon: float | None = None,
-        client_ip: str = "127.0.0.1",
-    ) -> dict[str, Any]:
-        with self.connect(sync_cloud=True) as conn:
-            check = self._verify_pin_conn(conn, pin, client_ip, "SOS_COUNTDOWN_CANCEL")
-            if not check["allowed"]:
-                return {"ok": False, "status": 429 if check.get("locked") else 403, "error": check["error"]}
-            if check["mode"] == "DURESS_PIN":
-                sos_id = self._insert_duress_sos_conn(conn, "Silent Duress Cancel Trap", client_ip, lat, lon)
-                return {"ok": True, "cancelled": True, "masked_safe": True, "duress_silent": True, "sos_id": sos_id}
-            self._append_audit_conn(conn, "CITIZEN_SOS", "CANCEL_SOS_COUNTDOWN", "countdown", client_ip, "CANCELLED_PIN_OK")
-            return {"ok": True, "cancelled": True, "masked_safe": False, "duress_silent": False}
-
-    def create_sos(
-        self,
-        trigger_source: str,
-        lat: float | None,
-        lon: float | None,
-        location_label: str,
-        sms_payload: str,
-        silent_mode: bool = False,
-        duress_triggered: bool = False,
-        redact_medical: bool = False,
-        sos_ref: str = "",
-    ) -> int:
-        now = utc_now_iso()
-        ref = sos_ref or f"SOS-{secrets.token_hex(2).upper()}"
-        vhash = compute_sos_verification(ref, now, sms_payload)
         with self.connect(sync_cloud=True) as conn:
             cur = conn.execute(
                 """
-                INSERT INTO sos_events (
-                    sos_ref, trigger_source, latitude, longitude, location_label, sms_payload,
-                    verification_hash, silent_mode, duress_triggered, redact_medical, active, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                INSERT INTO sos_events (trigger_source, latitude, longitude, location_label, sms_payload, active, created_at)
+                VALUES (?, ?, ?, ?, ?, 1, ?)
                 """,
-                (
-                    ref,
-                    trigger_source,
-                    lat,
-                    lon,
-                    location_label,
-                    sms_payload,
-                    vhash,
-                    1 if silent_mode else 0,
-                    1 if duress_triggered else 0,
-                    1 if redact_medical else 0,
-                    now,
-                ),
+                (trigger_source, lat, lon, location_label, sms_payload, now),
             )
             return int(cur.lastrowid)
 
-    def resolve_sos(self, sos_id: int, pin: str = "", client_ip: str = "127.0.0.1") -> dict[str, Any]:
+    def resolve_sos(self, sos_id: int) -> bool:
         now = utc_now_iso()
         with self.connect(sync_cloud=True) as conn:
-            row = conn.execute("SELECT * FROM sos_events WHERE id = ?", (sos_id,)).fetchone()
-            if row is None:
-                return {"ok": False, "status": 404, "error": "SOS event not found"}
-            check = self._verify_pin_conn(conn, pin, client_ip, "SOS_RESOLVE")
-            if not check["allowed"]:
-                return {"ok": False, "status": 429 if check.get("locked") else 403, "error": check["error"]}
-            if check["mode"] == "DURESS_PIN":
-                conn.execute(
-                    "UPDATE sos_events SET duress_triggered = 1, silent_mode = 1, active = 1 WHERE id = ?",
-                    (sos_id,),
-                )
-                self._append_audit_conn(
-                    conn,
-                    "DURESS_GUARD",
-                    "SOS_DURESS_COERCION_SILENT",
-                    row["sos_ref"] or f"sos_{sos_id}",
-                    client_ip,
-                    "DURESS_ACTIVE",
-                )
-                return {"ok": True, "resolved": True, "masked_safe": True, "duress_silent": True}
-
-            conn.execute(
-                "UPDATE sos_events SET active = 0, resolved_at = ?, resolution_mode = ? WHERE id = ?",
-                (now, check["mode"], sos_id),
-            )
-            return {"ok": True, "resolved": True, "masked_safe": False, "duress_silent": False}
-
-    def create_safety_checkin(self, label: str, duration_seconds: int, client_ip: str = "127.0.0.1") -> dict[str, Any]:
-        dur = max(5, min(86400, int(duration_seconds)))
-        now = utc_now_iso()
-        expires = utc_now_iso(dur / 60.0)
-        clean_label = str(label or "Safety Check-In Watch").strip()[:100] or "Safety Check-In Watch"
-        with self.connect(sync_cloud=True) as conn:
-            conn.execute("UPDATE safety_checkins SET status = 'REPLACED', completed_at = ? WHERE status = 'ARMED'", (now,))
-            cur = conn.execute(
-                """
-                INSERT INTO safety_checkins (label, duration_seconds, expires_at, status, created_at)
-                VALUES (?, ?, ?, 'ARMED', ?)
-                """,
-                (clean_label, dur, expires, now),
-            )
-            self._append_audit_conn(conn, "CITIZEN_WATCH", "ARM_DEADMAN_TIMER", f"{clean_label} ({dur}s)", client_ip, "ARMED")
-            row = conn.execute("SELECT * FROM safety_checkins WHERE id = ?", (int(cur.lastrowid),)).fetchone()
-            return dict(row)
-
-    def confirm_safety_checkin(self, checkin_id: int, pin: str = "", client_ip: str = "127.0.0.1") -> dict[str, Any]:
-        now = utc_now_iso()
-        with self.connect(sync_cloud=True) as conn:
-            row = conn.execute("SELECT * FROM safety_checkins WHERE id = ?", (checkin_id,)).fetchone()
-            if row is None:
-                return {"ok": False, "status": 404, "error": "Check-in timer not found"}
-            check = self._verify_pin_conn(conn, pin, client_ip, "DEADMAN_CHECKIN_CONFIRM")
-            if not check["allowed"]:
-                return {"ok": False, "status": 429 if check.get("locked") else 403, "error": check["error"]}
-            if check["mode"] == "DURESS_PIN":
-                sos_id = self._insert_duress_sos_conn(conn, f"Duress Check-In ({row['label']})", client_ip)
-                conn.execute(
-                    "UPDATE safety_checkins SET status = 'COMPLETED', completed_at = ? WHERE id = ?",
-                    (now, checkin_id),
-                )
-                return {"ok": True, "confirmed": True, "masked_safe": True, "duress_silent": True, "sos_id": sos_id}
-            conn.execute(
-                "UPDATE safety_checkins SET status = 'COMPLETED', completed_at = ? WHERE id = ?",
-                (now, checkin_id),
-            )
-            self._append_audit_conn(conn, "CITIZEN_WATCH", "CONFIRM_DEADMAN_SAFE", row["label"], client_ip, "SAFE")
-            return {"ok": True, "confirmed": True, "masked_safe": False, "duress_silent": False}
-
-    def _evaluate_expired_checkins_conn(self, conn: sqlite3.Connection, client_ip: str = "WATCHDOG") -> list[int]:
-        now_dt = datetime.now(timezone.utc)
-        now_iso = utc_now_iso()
-        armed_rows = conn.execute("SELECT * FROM safety_checkins WHERE status = 'ARMED'").fetchall()
-        triggered_ids: list[int] = []
-        if not armed_rows:
-            return triggered_ids
-        prof = dict(conn.execute("SELECT * FROM citizen_profile WHERE id = 1").fetchone())
-        prof["allergies"] = json.loads(prof.pop("allergies_json"))
-        sec = conn.execute("SELECT redact_medical_sms FROM sos_security WHERE id = 1").fetchone()
-        redact = bool(sec and sec["redact_medical_sms"])
-
-        for row in armed_rows:
-            try:
-                exp_dt = datetime.fromisoformat(row["expires_at"])
-            except ValueError:
-                continue
-            if exp_dt <= now_dt:
-                sos_ref = f"SOS-{secrets.token_hex(2).upper()}"
-                sms_payload = build_sos_sms_payload(
-                    prof,
-                    f"MISSED CHECK-IN: {row['label']} @ {prof['village_or_city']}",
-                    None,
-                    None,
-                    redact_medical=redact,
-                    sos_ref=sos_ref,
-                )
-                vhash = compute_sos_verification(sos_ref, now_iso, sms_payload)
-                cur = conn.execute(
-                    """
-                    INSERT INTO sos_events (
-                        sos_ref, trigger_source, latitude, longitude, location_label, sms_payload,
-                        verification_hash, silent_mode, duress_triggered, redact_medical, active, created_at
-                    ) VALUES (?, ?, NULL, NULL, ?, ?, ?, 0, 0, ?, 1, ?)
-                    """,
-                    (
-                        sos_ref,
-                        f"Dead-Man Safety Timer Expired ({row['label']})",
-                        prof["village_or_city"],
-                        sms_payload,
-                        vhash,
-                        1 if redact else 0,
-                        now_iso,
-                    ),
-                )
-                sos_id = int(cur.lastrowid)
-                conn.execute(
-                    "UPDATE safety_checkins SET status = 'TRIGGERED_SOS', sos_event_id = ?, completed_at = ? WHERE id = ?",
-                    (sos_id, now_iso, row["id"]),
-                )
-                self._append_audit_conn(conn, "DEADMAN_WATCHDOG", "DEADMAN_TIMER_EXPIRED_SOS", sos_ref, client_ip, "ACTIVE")
-                triggered_ids.append(sos_id)
-        return triggered_ids
-
-    def evaluate_expired_checkins(self, client_ip: str = "WATCHDOG") -> list[int]:
-        with self.connect(sync_cloud=True) as conn:
-            return self._evaluate_expired_checkins_conn(conn, client_ip)
+            cur = conn.execute("UPDATE sos_events SET active = 0, resolved_at = ? WHERE id = ?", (now, sos_id))
+            return cur.rowcount > 0
 
     def reserve_bed_and_ambulance(self, referral_code: str, hospital_name: str, bed_type: str) -> dict[str, Any] | None:
         now = utc_now_iso()
