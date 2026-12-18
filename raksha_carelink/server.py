@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import mimetypes
 import os
@@ -14,6 +15,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from .assistant import get_assistant_capabilities, handle_assistant_chat, synthesize_neural_speech
+from .auth import AuthRegistry
 from .db import Database, get_database_for_space, sanitize_space_id
 from .engines import (
     build_fhir_r4_bundle,
@@ -25,6 +28,7 @@ from .engines import (
     decode_sms_token,
     evaluate_recovery_vital,
     inspect_caller_or_apk,
+    inspect_upi_payload,
     parse_discharge_summary,
     recommend_hospital,
 )
@@ -32,6 +36,7 @@ from .knowledge_base import NATIONAL_HELPLINES, OFFLINE_FIRST_AID, SENIOR_SCAM_Q
 from .qr_gen import generate_qr_svg
 from .security import (
     CSRFManager,
+    SessionTokenManager,
     SlidingWindowRateLimiter,
     WAFEngine,
     WAF_SIGNATURES,
@@ -49,23 +54,31 @@ _SERVERLESS_STATE: dict[str, Any] = {}
 
 def _get_serverless_state() -> dict[str, Any]:
     if not _SERVERLESS_STATE:
-        _SERVERLESS_STATE["db"] = Database()
+        db = Database()
+        _SERVERLESS_STATE["db"] = db
+        _SERVERLESS_STATE["auth"] = AuthRegistry(Path(db.db_path).parent / "raksha_auth_accounts.db")
         _SERVERLESS_STATE["public_dir"] = PUBLIC_DIR
         _SERVERLESS_STATE["waf"] = WAFEngine()
         _SERVERLESS_STATE["limiter"] = SlidingWindowRateLimiter()
         _SERVERLESS_STATE["csrf"] = CSRFManager()
+        _SERVERLESS_STATE["sessions"] = SessionTokenManager()
     return _SERVERLESS_STATE
 
 
 class RakshaCareLinkHandler(BaseHTTPRequestHandler):
-    """Hardened REST API + accessible web server with active WAF and audit logging."""
+    """Hardened REST API + accessible web server with active WAF, isolated user auth, and audit logging."""
 
-    server_version = "RakshaCareLink/2.6"
+    server_version = "RakshaCareLink/3.0"
 
     @property
     def db(self) -> Database:
         val = getattr(self.server, "db", None)
         return val if val is not None else _get_serverless_state()["db"]
+
+    @property
+    def auth(self) -> AuthRegistry:
+        val = getattr(self.server, "auth", None)
+        return val if val is not None else _get_serverless_state()["auth"]
 
     @property
     def public_dir(self) -> Path:
@@ -86,6 +99,11 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
     def csrf(self) -> CSRFManager:
         val = getattr(self.server, "csrf", None)
         return val if val is not None else _get_serverless_state()["csrf"]
+
+    @property
+    def sessions(self) -> SessionTokenManager:
+        val = getattr(self.server, "sessions", None)
+        return val if val is not None else _get_serverless_state()["sessions"]
 
     def log_message(self, format: str, *args: Any) -> None:
         return
@@ -137,12 +155,64 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
             clean_query_str = parsed.query
         return path, clean_query_str, query
 
-    def _active_db(self, body: dict[str, Any] | None = None, query: dict[str, list[str]] | None = None) -> Database:
+    def _is_https(self) -> bool:
+        return bool(os.environ.get("VERCEL") or self.headers.get("X-Forwarded-Proto") == "https")
+
+    def _cookie_suffix(self) -> str:
+        return "Path=/; HttpOnly; SameSite=Strict" + ("; Secure" if self._is_https() else "")
+
+    def _parse_cookies(self) -> SimpleCookie:
+        cookie = SimpleCookie()
+        try:
+            cookie.load(self.headers.get("Cookie", ""))
+        except Exception:
+            cookie = SimpleCookie()
+        return cookie
+
+    def _current_session(self) -> dict[str, Any] | None:
+        morsel = self._parse_cookies().get("rc_auth_session")
+        if not morsel or not morsel.value:
+            return None
+        sess = self.sessions.verify_session(morsel.value)
+        if not sess:
+            return None
+        acct = self.auth.get_account_by_id(int(sess["uid"]))
+        if acct is not None and int(acct["token_version"]) != int(sess.get("ver", 1)):
+            return None
+        return sess
+
+    def _active_db_or_forbid(
+        self,
+        body: dict[str, Any] | None = None,
+        query: dict[str, list[str]] | None = None,
+    ) -> Database | None:
         q = query if query is not None else self._resolve_request_target()[2]
         raw_space = q.get("space", [None])[0] or self.headers.get("X-Workspace-ID")
         if not raw_space and body:
             raw_space = body.get("space_id")
-        return get_database_for_space(str(raw_space) if raw_space else None, self.db)
+
+        session = self._current_session()
+        if not raw_space or str(raw_space).strip().upper() == "MY":
+            target_space = session["spc"] if session else "DEMO-INDIA"
+        else:
+            target_space = sanitize_space_id(str(raw_space))
+
+        if self.auth.is_protected_space(target_space):
+            if not session or not hmac.compare_digest(str(session.get("spc", "")), target_space):
+                ip = self._client_ip()
+                self.limiter.record_threat_strike(ip)
+                self.db.log_audit("IDOR_GUARD", "BLOCK_CROSS_PROFILE_ACCESS", target_space, ip, "403_FORBIDDEN")
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"error": "Access denied: This personal profile is private and locked to its authenticated owner."},
+                )
+                return None
+
+        return get_database_for_space(target_space, self.db)
+
+    def _active_db(self, body: dict[str, Any] | None = None, query: dict[str, list[str]] | None = None) -> Database:
+        db = self._active_db_or_forbid(body=body, query=query)
+        return db if db is not None else self.db
 
     def _apply_common_headers(self, extra_headers: dict[str, str] | None = None) -> None:
         for k, v in build_security_headers().items():
@@ -183,9 +253,29 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
             raise ValueError("JSON payload must be an object")
         return data
 
-    def _check_rate_and_waf(self, path: str, query_str: str, body: Any = None, is_sensitive: bool = False) -> bool:
+    def _check_rate_and_waf(
+        self,
+        path: str,
+        query_str: str,
+        body: Any = None,
+        is_sensitive: bool = False,
+        is_auth: bool = False,
+    ) -> bool:
         ip = self._client_ip()
-        allowed, remaining, retry_after = self.limiter.check(ip, is_sensitive=is_sensitive)
+        quarantined, q_retry = self.limiter.is_quarantined(ip)
+        if quarantined:
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "error": "IP temporarily quarantined by RakshaCareLink Adaptive Firewall due to repeated attack probes.",
+                    "rule": "FIREWALL_IP_QUARANTINE",
+                    "retry_after_seconds": q_retry,
+                },
+                extra_headers={"X-WAF-Blocked": "FIREWALL_IP_QUARANTINE", "Retry-After": str(q_retry)},
+            )
+            return False
+
+        allowed, remaining, retry_after = self.limiter.check(ip, is_sensitive=is_sensitive, is_auth=is_auth)
         if not allowed:
             self.db.log_audit("ANONYMOUS", "RATE_LIMIT_BLOCK", path, ip, "429_BLOCKED")
             self._send_json(
@@ -195,10 +285,17 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
             )
             return False
 
-        blocked, rule_id, reason = self.waf.inspect_request(path, query_str, body)
+        blocked, rule_id, reason = self.waf.inspect_request(path, query_str, body, headers=self.headers)
         if blocked:
             incident_id = f"WAF-{secrets.token_hex(4).upper()}"
-            self.db.log_audit("WAF_SHIELD", f"BLOCK_{rule_id}", f"{path} ({incident_id})", ip, "403_BLOCKED")
+            just_quarantined = self.limiter.record_threat_strike(ip)
+            self.db.log_audit(
+                "WAF_SHIELD",
+                "WAF_AUTO_IP_QUARANTINE" if just_quarantined else f"BLOCK_{rule_id}",
+                f"{path} ({incident_id})",
+                ip,
+                "403_BLOCKED",
+            )
             self._send_json(
                 HTTPStatus.FORBIDDEN,
                 {
@@ -212,18 +309,34 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _verify_origin_and_ctype(self, path: str) -> bool:
+        origin = (self.headers.get("Origin") or "").strip()
+        host = (self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "").strip()
+        if origin and host:
+            orig_host = (urlparse(origin).netloc or "").lower()
+            if orig_host and orig_host != host.lower():
+                ip = self._client_ip()
+                self.limiter.record_threat_strike(ip)
+                self.db.log_audit("ORIGIN_GUARD", "BLOCK_CROSS_ORIGIN", f"{path} ({orig_host})", ip, "403_ORIGIN_MISMATCH")
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Cross-origin mutation blocked by security policy."})
+                return False
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        if length > 0:
+            ctype = (self.headers.get("Content-Type") or "").lower()
+            if ctype and "application/json" not in ctype:
+                self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "Content-Type must be application/json"})
+                return False
+        return True
+
     def _verify_csrf(self, path: str) -> bool:
-        cookie_hdr = self.headers.get("Cookie", "")
-        cookie = SimpleCookie()
-        try:
-            cookie.load(cookie_hdr)
-        except Exception:
-            cookie = SimpleCookie()
+        cookie = self._parse_cookies()
         seed_morsel = cookie.get("rc_csrf_seed")
         cookie_seed = seed_morsel.value if seed_morsel else ""
         header_token = self.headers.get("X-CSRF-Token", "").strip()
         if not self.csrf.verify_token(cookie_seed, header_token):
-            self.db.log_audit("CSRF_GUARD", "BLOCK_FORGED_MUTATION", path, self._client_ip(), "403_CSRF_FAILED")
+            ip = self._client_ip()
+            self.limiter.record_threat_strike(ip)
+            self.db.log_audit("CSRF_GUARD", "BLOCK_FORGED_MUTATION", path, ip, "403_CSRF_FAILED")
             self._send_json(
                 HTTPStatus.FORBIDDEN,
                 {"error": "CSRF validation failed. Fetch /api/security/csrf token first."},
@@ -242,18 +355,27 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path, query_str, query = self._resolve_request_target()
+        if not self._verify_origin_and_ctype(path):
+            return
         try:
             body = self._read_json()
         except (ValueError, json.JSONDecodeError) as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return
+        is_auth = path.startswith("/api/auth/")
         sensitive = path in (
             "/api/sos",
+            "/api/sos/resolve",
+            "/api/sos/cancel-countdown",
+            "/api/sos/security",
+            "/api/sos/checkin-confirm",
+            "/api/scams/release-hold",
+            "/api/scams/blocklist/remove",
             "/api/demo/reset",
             "/api/security/verify-chain",
             "/api/workspaces/create",
         )
-        if not self._check_rate_and_waf(path, query_str, body, is_sensitive=sensitive):
+        if not self._check_rate_and_waf(path, query_str, body, is_sensitive=sensitive, is_auth=is_auth):
             return
         if not self._verify_csrf(path):
             return
@@ -261,6 +383,8 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
 
     def do_PATCH(self) -> None:
         path, query_str, query = self._resolve_request_target()
+        if not self._verify_origin_and_ctype(path):
+            return
         try:
             body = self._read_json()
         except (ValueError, json.JSONDecodeError) as exc:
@@ -286,22 +410,34 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/security/csrf":
-            cookie_hdr = self.headers.get("Cookie", "")
-            cookie = SimpleCookie()
-            try:
-                cookie.load(cookie_hdr)
-            except Exception:
-                cookie = SimpleCookie()
+            cookie = self._parse_cookies()
             existing = cookie.get("rc_csrf_seed")
             seed, token = self.csrf.issue_token(existing.value if existing else None)
             self._send_json(
                 HTTPStatus.OK,
                 {"csrf_token": token, "waf_active": True, "csp_enforced": True},
-                extra_headers={"Set-Cookie": f"rc_csrf_seed={seed}; Path=/; HttpOnly; SameSite=Strict"},
+                extra_headers={"Set-Cookie": f"rc_csrf_seed={seed}; {self._cookie_suffix()}"},
             )
             return
 
-        db = self._active_db(query=query)
+        if path == "/api/auth/me":
+            sess = self._current_session()
+            if not sess:
+                self._send_json(HTTPStatus.OK, {"authenticated": False, "user": None})
+                return
+            acct = self.auth.get_account_by_id(int(sess["uid"]))
+            user_info = acct or {
+                "id": int(sess["uid"]),
+                "username": sess["usr"],
+                "display_name": sess["usr"],
+                "space_id": sess["spc"],
+            }
+            self._send_json(HTTPStatus.OK, {"authenticated": True, "user": user_info})
+            return
+
+        db = self._active_db_or_forbid(query=query)
+        if db is None:
+            return
 
         if path == "/api/security/status":
             bundle = db.get_bundle()
@@ -310,18 +446,37 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
                 HTTPStatus.OK,
                 {
                     "workspace_id": db.space_id,
-                    "waf_rules_count": len(WAF_SIGNATURES),
-                    "waf_categories": [r[0] for r in WAF_SIGNATURES],
+                    "waf_rules_count": len(WAF_SIGNATURES) + 3,
+                    "waf_categories": [r[0] for r in WAF_SIGNATURES] + [
+                        "MALWARE_UPLOAD_GUARD",
+                        "HEADER_INJECTION_CRLF",
+                        "JSON_DOS_LIMIT",
+                    ],
                     "rate_limiter": {
                         "general_per_min": self.limiter.general_limit,
                         "sensitive_per_min": self.limiter.sensitive_limit,
+                        "auth_per_min": self.limiter.auth_limit,
+                        "quarantine_threshold": self.limiter.quarantine_threshold,
                     },
                     "headers_enforced": list(build_security_headers().keys()),
-                    "csrf_protection": "HMAC-SHA256 + SameSite=Strict HttpOnly Cookie",
+                    "csrf_protection": "HMAC-SHA256 + SameSite=Strict HttpOnly Cookie + Origin Check",
+                    "profile_isolation": "PBKDF2-SHA256 (200k) + HMAC HttpOnly Session + Strict Anti-IDOR",
                     "audit_chain": chain,
                     "recent_audit_logs": bundle["audit_logs"],
                 },
             )
+            return
+
+        if path == "/api/scams/blocklist":
+            self._send_json(HTTPStatus.OK, {"blocklist": db.get_blocklist()})
+            return
+
+        if path == "/api/sos/security":
+            self._send_json(HTTPStatus.OK, db.get_sos_security_public())
+            return
+
+        if path == "/api/assistant/capabilities":
+            self._send_json(HTTPStatus.OK, get_assistant_capabilities())
             return
 
         if path == "/api/bundle":
@@ -337,6 +492,9 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/pairing-qr.svg":
+            if self.auth.is_protected_space(db.space_id):
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Private user profiles cannot generate public pairing QR links."})
+                return
             raw_host = self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "rakshacarelink.vercel.app"
             safe_host = re.sub(r"[^a-zA-Z0-9\.\:\-]", "", raw_host) or "rakshacarelink.vercel.app"
             proto = "https" if (self.headers.get("X-Forwarded-Proto") == "https" or ".vercel.app" in safe_host) else "http"
@@ -407,11 +565,112 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
 
     def _handle_api_post(self, path: str, body: dict[str, Any], query: dict[str, list[str]] | None = None) -> None:
         ip = self._client_ip()
-        db = self._active_db(body, query=query)
+
+        if path == "/api/auth/register":
+            ok, msg, code, out = self.auth.register_user(
+                str(body.get("username", "")),
+                str(body.get("password", "")),
+                str(body.get("display_name") or body.get("full_name") or ""),
+                self.db,
+                profile_seed={
+                    "full_name": body.get("full_name") or body.get("display_name"),
+                    "age": body.get("age"),
+                    "gender": body.get("gender"),
+                    "blood_group": body.get("blood_group"),
+                    "abha_id": body.get("abha_id"),
+                    "village_or_city": body.get("village_or_city"),
+                    "allergies": body.get("allergies"),
+                    "chronic_conditions": body.get("chronic_conditions"),
+                    "caregiver_name": body.get("caregiver_name"),
+                    "caregiver_phone": body.get("caregiver_phone"),
+                },
+            )
+            if not ok:
+                self._send_json(code, {"error": msg})
+                return
+            user = out["user"]
+            sess_tok = self.sessions.issue_session(user["id"], user["username"], user["space_id"], user["token_version"])
+            self.db.log_audit("AUTH_GUARD", "REGISTER_USER_ACCOUNT", user["username"], ip, "CREATED")
+            self._send_json(
+                code,
+                {"authenticated": True, "user": user, "recovery_code": out["recovery_code"], "message": msg},
+                extra_headers={"Set-Cookie": f"rc_auth_session={sess_tok}; {self._cookie_suffix()}; Max-Age=86400"},
+            )
+            return
+
+        if path == "/api/auth/login":
+            ok, msg, code, out = self.auth.login_user(str(body.get("username", "")), str(body.get("password", "")))
+            if not ok:
+                self.limiter.record_threat_strike(ip)
+                self.db.log_audit("AUTH_GUARD", "LOGIN_FAILED", str(body.get("username", ""))[:32], ip, f"{code}_DENIED")
+                self._send_json(code, {"error": msg})
+                return
+            user = out["user"]
+            sess_tok = self.sessions.issue_session(user["id"], user["username"], user["space_id"], user["token_version"])
+            self.db.log_audit("AUTH_GUARD", "LOGIN_SUCCESS", user["username"], ip, "OK")
+            self._send_json(
+                code,
+                {"authenticated": True, "user": user, "message": msg},
+                extra_headers={"Set-Cookie": f"rc_auth_session={sess_tok}; {self._cookie_suffix()}; Max-Age=86400"},
+            )
+            return
+
+        if path == "/api/auth/logout":
+            self.db.log_audit("AUTH_GUARD", "LOGOUT_SESSION", "session", ip, "CLEARED")
+            self._send_json(
+                HTTPStatus.OK,
+                {"authenticated": False, "logged_out": True},
+                extra_headers={"Set-Cookie": f"rc_auth_session=; {self._cookie_suffix()}; Max-Age=0"},
+            )
+            return
+
+        if path == "/api/auth/recover":
+            ok, msg, code, out = self.auth.recover_password(
+                str(body.get("username", "")),
+                str(body.get("recovery_code", "")),
+                str(body.get("new_password", "")),
+            )
+            if not ok:
+                self.limiter.record_threat_strike(ip)
+                self._send_json(code, {"error": msg})
+                return
+            self.db.log_audit("AUTH_GUARD", "RECOVER_PASSWORD", str(body.get("username", ""))[:32], ip, "OK")
+            self._send_json(code, {"ok": True, "message": msg, "recovery_code": out["recovery_code"]})
+            return
+
+        if path == "/api/auth/change-password":
+            sess = self._current_session()
+            if not sess:
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Sign in to change your account password."})
+                return
+            ok, msg, code = self.auth.change_password(
+                int(sess["uid"]),
+                str(body.get("current_password", "")),
+                str(body.get("new_password", "")),
+            )
+            if not ok:
+                self._send_json(code, {"error": msg})
+                return
+            acct = self.auth.get_account_by_id(int(sess["uid"]))
+            new_ver = acct["token_version"] if acct else int(sess.get("ver", 1)) + 1
+            sess_tok = self.sessions.issue_session(int(sess["uid"]), sess["usr"], sess["spc"], new_ver)
+            self._send_json(
+                code,
+                {"ok": True, "message": msg},
+                extra_headers={"Set-Cookie": f"rc_auth_session={sess_tok}; {self._cookie_suffix()}; Max-Age=86400"},
+            )
+            return
+
+        db = self._active_db_or_forbid(body, query=query)
+        if db is None:
+            return
 
         if path == "/api/workspaces/create":
             raw_code = str(body.get("space_id", "")).strip()
             candidate = sanitize_space_id(raw_code) if raw_code else "DEMO-INDIA"
+            if candidate.startswith("USR-") or self.auth.is_protected_space(candidate):
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Protected private profile codes (USR-*) cannot be claimed via workspace creation."})
+                return
             if candidate == "DEMO-INDIA":
                 candidate = f"FAM-{secrets.randbelow(9000) + 1000}"
             ws_db = get_database_for_space(candidate, self.db)
@@ -480,6 +739,7 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
                 content or url_hint,
                 url_hint=url_hint,
                 screenshot_preview=str(body.get("screenshot_preview", "")),
+                blocklist=db.get_blocklist(),
             )
             sid, case_id = db.save_scam_scan(res)
             db.log_audit("RAKSHA_CAP", f"CLASSIFY_{res['verdict'].upper().replace(' ', '_')}", case_id, ip, "OK")
@@ -491,8 +751,58 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
             if not identifier:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Phone number, SMS header, UPI handle, or .apk filename is required"})
                 return
-            res = inspect_caller_or_apk(identifier, str(body.get("context", "")))
+            res = inspect_caller_or_apk(identifier, str(body.get("context", "")), blocklist=db.get_blocklist())
             db.log_audit("CALLER_APK_SHIELD", f"SCREEN_{res['verdict'].upper().replace(' ', '_')}", identifier[:40], ip, "OK")
+            self._send_json(HTTPStatus.OK, res)
+            return
+
+        if path == "/api/scams/inspect-upi":
+            raw_upi = str(body.get("upi_input") or body.get("identifier") or "").strip()
+            if not raw_upi:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "UPI URI (upi://pay?...) or UPI ID is required"})
+                return
+            res = inspect_upi_payload(raw_upi, context=str(body.get("context", "")), blocklist=db.get_blocklist())
+            db.log_audit("UPI_GUARD", f"INSPECT_UPI_{res['verdict'].upper().replace(' ', '_')}", (res["vpa"] or raw_upi)[:40], ip, "OK")
+            self._send_json(HTTPStatus.OK, res)
+            return
+
+        if path == "/api/scams/release-hold":
+            sid = body.get("id")
+            if not sid:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "id is required"})
+                return
+            res = db.release_scam_safe_hold(int(sid), pin=str(body.get("pin", "")), client_ip=ip)
+            if not res.get("ok"):
+                self._send_json(int(res.get("status", 403)), {"error": res.get("error", "Denied")})
+                return
+            self._send_json(HTTPStatus.OK, res)
+            return
+
+        if path == "/api/scams/blocklist":
+            val = str(body.get("indicator_value", "")).strip()
+            if not val:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "indicator_value is required"})
+                return
+            item = db.add_blocklist_item(
+                str(body.get("indicator_type", "Threat Indicator")),
+                val,
+                reason=str(body.get("reason", "")),
+                added_by=str(body.get("added_by", "Citizen")),
+            )
+            db.log_audit("THREAT_QUARANTINE", "ADD_BLOCKLIST_ITEM", item["normalized_value"][:40], ip, "BLOCKED")
+            self._send_json(HTTPStatus.CREATED, item)
+            return
+
+        if path == "/api/scams/blocklist/remove":
+            bid = body.get("id")
+            if not bid:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "id is required"})
+                return
+            res = db.remove_blocklist_item(int(bid), pin=str(body.get("pin", "")), client_ip=ip)
+            if not res.get("ok"):
+                self._send_json(int(res.get("status", 403)), {"error": res.get("error", "Denied")})
+                return
+            db.log_audit("THREAT_QUARANTINE", "REMOVE_BLOCKLIST_ITEM", f"block_{bid}", ip, "OK")
             self._send_json(HTTPStatus.OK, res)
             return
 
@@ -513,19 +823,50 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
 
         if path == "/api/sos":
             bundle = db.get_bundle()
+            sos_sec = bundle["sos_security"]
             lat = body.get("latitude")
             lon = body.get("longitude")
+            lat_f = float(lat) if lat is not None and str(lat).strip() != "" else None
+            lon_f = float(lon) if lon is not None and str(lon).strip() != "" else None
+            silent_mode = bool(body.get("silent_mode", sos_sec["silent_default"]))
+            redact_medical = bool(body.get("redact_medical", sos_sec["redact_medical_sms"]))
+            sos_ref = f"SOS-{secrets.token_hex(2).upper()}"
             loc_label = str(body.get("location_label", bundle["profile"]["village_or_city"])).strip()
-            sms_payload = build_sos_sms_payload(bundle["profile"], loc_label, lat, lon)
+            sms_payload = build_sos_sms_payload(
+                bundle["profile"],
+                loc_label,
+                lat_f,
+                lon_f,
+                redact_medical=redact_medical,
+                sos_ref=sos_ref,
+            )
             sos_id = db.create_sos(
-                str(body.get("trigger_source", "SOS Countdown")),
-                float(lat) if lat is not None else None,
-                float(lon) if lon is not None else None,
+                str(body.get("trigger_source", "Silent Covert SOS" if silent_mode else "SOS Countdown")),
+                lat_f,
+                lon_f,
                 loc_label,
                 sms_payload,
+                silent_mode=silent_mode,
+                redact_medical=redact_medical,
+                sos_ref=sos_ref,
             )
-            db.log_audit("CITIZEN_SOS", "TRIGGER_EMERGENCY_SOS", f"sos_{sos_id}", ip, "ACTIVE")
-            self._send_json(HTTPStatus.CREATED, {"id": sos_id, "sms_payload": sms_payload})
+            db.log_audit(
+                "CITIZEN_SOS",
+                "TRIGGER_SILENT_SOS" if silent_mode else "TRIGGER_EMERGENCY_SOS",
+                sos_ref,
+                ip,
+                "ACTIVE",
+            )
+            self._send_json(
+                HTTPStatus.CREATED,
+                {
+                    "id": sos_id,
+                    "sos_ref": sos_ref,
+                    "sms_payload": sms_payload,
+                    "silent_mode": silent_mode,
+                    "redact_medical": redact_medical,
+                },
+            )
             return
 
         if path == "/api/sos/resolve":
@@ -533,10 +874,98 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
             if not sos_id:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "id is required"})
                 return
-            ok = db.resolve_sos(int(sos_id))
-            if ok:
+            res = db.resolve_sos(int(sos_id), pin=str(body.get("pin", "")), client_ip=ip)
+            if not res.get("ok"):
+                self._send_json(int(res.get("status", 403)), {"error": res.get("error", "Unable to resolve SOS")})
+                return
+            if not res.get("duress_silent"):
                 db.log_audit("CAREGIVER", "RESOLVE_SOS", f"sos_{sos_id}", ip, "RESOLVED")
-            self._send_json(HTTPStatus.OK if ok else HTTPStatus.NOT_FOUND, {"resolved": ok})
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "resolved": True,
+                    "masked_safe": bool(res.get("masked_safe")),
+                    "duress_silent": bool(res.get("duress_silent")),
+                },
+            )
+            return
+
+        if path == "/api/sos/cancel-countdown":
+            lat = body.get("latitude")
+            lon = body.get("longitude")
+            lat_f = float(lat) if lat is not None and str(lat).strip() != "" else None
+            lon_f = float(lon) if lon is not None and str(lon).strip() != "" else None
+            res = db.trigger_duress_countdown_cancel(str(body.get("pin", "")), lat=lat_f, lon=lon_f, client_ip=ip)
+            if not res.get("ok"):
+                self._send_json(int(res.get("status", 403)), {"error": res.get("error", "Invalid Safe-PIN")})
+                return
+            self._send_json(HTTPStatus.OK, res)
+            return
+
+        if path == "/api/sos/security":
+            ok, msg, code, sec_pub = db.update_sos_security(body, client_ip=ip)
+            payload: dict[str, Any] = {"ok": ok, "message": msg, "sos_security": sec_pub}
+            if not ok:
+                payload["error"] = msg
+            self._send_json(code, payload)
+            return
+
+        if path == "/api/sos/checkin-timer":
+            try:
+                dur = int(body.get("duration_seconds", 300))
+            except (TypeError, ValueError):
+                dur = 300
+            item = db.create_safety_checkin(str(body.get("label", "Safety Check-In Watch")), dur, client_ip=ip)
+            self._send_json(HTTPStatus.CREATED, item)
+            return
+
+        if path == "/api/sos/checkin-confirm":
+            cid = body.get("id")
+            if not cid:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "id is required"})
+                return
+            res = db.confirm_safety_checkin(int(cid), pin=str(body.get("pin", "")), client_ip=ip)
+            if not res.get("ok"):
+                self._send_json(int(res.get("status", 403)), {"error": res.get("error", "Denied")})
+                return
+            self._send_json(HTTPStatus.OK, res)
+            return
+
+        if path == "/api/sos/checkin-evaluate":
+            triggered = db.evaluate_expired_checkins(client_ip=ip)
+            self._send_json(HTTPStatus.OK, {"triggered_sos_ids": triggered})
+            return
+
+        if path == "/api/assistant/chat":
+            msg = str(body.get("message", "")).strip()
+            if not msg:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "message is required"})
+                return
+            out = handle_assistant_chat(db, msg, context=body.get("context") or {}, client_ip=ip)
+            self._send_json(HTTPStatus.OK, out)
+            return
+
+        if path == "/api/assistant/tts":
+            txt = str(body.get("text", "")).strip()
+            if not txt:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "text is required"})
+                return
+            try:
+                spd = float(body.get("speed", 1.0))
+            except (TypeError, ValueError):
+                spd = 1.0
+            res_tts = synthesize_neural_speech(txt, speed=spd)
+            if not res_tts:
+                self._send_json(HTTPStatus.NOT_IMPLEMENTED, {"error": "Cloud neural TTS not configured; using client natural female voice."})
+                return
+            audio_bytes, mime = res_tts
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(audio_bytes)))
+            self.send_header("Cache-Control", "no-store")
+            self._apply_common_headers()
+            self.end_headers()
+            self.wfile.write(audio_bytes)
             return
 
         if path == "/api/referrals":
@@ -666,7 +1095,9 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
 
     def _handle_api_patch(self, path: str, body: dict[str, Any], query: dict[str, list[str]] | None = None) -> None:
         ip = self._client_ip()
-        db = self._active_db(body, query=query)
+        db = self._active_db_or_forbid(body, query=query)
+        if db is None:
+            return
         if path == "/api/referrals/status":
             code = str(body.get("referral_code", "")).strip()
             status = str(body.get("status", "")).strip()
@@ -749,16 +1180,20 @@ def create_server(
     public_dir: str | Path | None = None,
     general_rate_limit: int = 180,
     sensitive_rate_limit: int = 40,
+    quarantine_threshold: int = 10,
 ) -> ThreadingHTTPServer:
     pub = Path(public_dir or PUBLIC_DIR)
     db = Database(db_path=db_path)
     server = ThreadingHTTPServer((host, port), RakshaCareLinkHandler)
     server.db = db  # type: ignore[attr-defined]
+    server.auth = AuthRegistry(Path(db.db_path).parent / "raksha_auth_accounts.db")  # type: ignore[attr-defined]
     server.public_dir = pub  # type: ignore[attr-defined]
     server.waf = WAFEngine()  # type: ignore[attr-defined]
     server.limiter = SlidingWindowRateLimiter(  # type: ignore[attr-defined]
         general_limit=general_rate_limit,
         sensitive_limit=sensitive_rate_limit,
+        quarantine_threshold=quarantine_threshold,
     )
     server.csrf = CSRFManager()  # type: ignore[attr-defined]
+    server.sessions = SessionTokenManager()  # type: ignore[attr-defined]
     return server

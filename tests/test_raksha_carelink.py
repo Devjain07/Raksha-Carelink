@@ -23,12 +23,15 @@ from raksha_carelink.db import Database, sanitize_space_id
 from raksha_carelink.engines import (
     build_fhir_r4_bundle,
     build_referral_payload,
+    build_sos_sms_payload,
     classify_scam_input,
     compute_mews_score,
     decode_sms_token,
     evaluate_maternal_trauma,
     evaluate_recovery_vital,
     inspect_caller_or_apk,
+    inspect_upi_payload,
+    inspect_url,
     parse_discharge_summary,
     recommend_hospital,
 )
@@ -124,6 +127,178 @@ class RakshaCareLinkEngineTests(unittest.TestCase):
         self.assertEqual(draft["medications"][1]["reconcile"], "DISCONTINUED")
         self.assertEqual(evaluate_recovery_vital(180, 108, 89, 140, "chest pain"), "RED")
         self.assertEqual(evaluate_recovery_vital(128, 82, 97, 120, ""), "GREEN")
+
+    def test_advanced_scam_upi_ussd_url_blocklist_and_sos_redaction(self) -> None:
+        # 1. UPI QR hidden amount tampering & collect trap
+        tamper_upi = inspect_upi_payload(
+            "upi://pay?pa=kyc-verify@ybl&pn=SBI%20Verification&am=49999&tn=Rs%201%20KYC%20Test",
+            context="Pay Rs 1 to verify KYC",
+        )
+        self.assertEqual(tamper_upi["verdict"], "Scam")
+        self.assertGreaterEqual(tamper_upi["risk_score"], 80)
+        self.assertTrue(any("Amount Tampering" in i for i in tamper_upi["indicators"]))
+
+        collect_upi = inspect_upi_payload("refund.care@okaxis", context="Enter PIN to receive cashback")
+        self.assertEqual(collect_upi["verdict"], "Scam")
+
+        # 2. USSD call-forwarding hijack & double-extension malware
+        ussd_res = inspect_caller_or_apk("*401*9876543210#")
+        self.assertEqual(ussd_res["verdict"], "Scam")
+        self.assertTrue(any("Call-Forwarding" in i for i in ussd_res["indicators"]))
+
+        dbl_apk = inspect_caller_or_apk("RTO_Challan.pdf.apk")
+        self.assertEqual(dbl_apk["verdict"], "Scam")
+        self.assertEqual(dbl_apk["risk_score"], 100)
+        self.assertTrue(any("Double-Extension" in i for i in dbl_apk["indicators"]))
+
+        # 3. Lookalike official registry & '@' authority phishing vs clean official domain
+        url_score_fake, url_flags_fake = inspect_url("https://sbi-kyc-help.co.in/verify")
+        self.assertGreaterEqual(url_score_fake, 35)
+        self.assertTrue(any("Outside Verified Registry" in f for f in url_flags_fake))
+
+        url_score_at, url_flags_at = inspect_url("https://sbi.co.in@evil-phish.com/login")
+        self.assertGreaterEqual(url_score_at, 45)
+        self.assertTrue(any("Credential Authority" in f for f in url_flags_at))
+
+        url_score_ok, _ = inspect_url("https://onlinesbi.sbi/personal")
+        self.assertEqual(url_score_ok, 0)
+
+        # 4. Voice-clone relative emergency & personal quarantine blocklist
+        vc = classify_scam_input("WhatsApp", "Papa I lost my phone, don't call my old number! Send money urgently via UPI.")
+        self.assertEqual(vc["verdict"], "Scam")
+        self.assertEqual(len(vc["evidence_hash"]), 64)
+
+        self.db.add_blocklist_item("Phone Number", "+91-99887-76655", "Impersonated bank fraudster")
+        bl = self.db.get_blocklist()
+        blocked_hit = inspect_caller_or_apk("+91 99887 76655", blocklist=bl)
+        self.assertEqual(blocked_hit["verdict"], "Scam")
+        self.assertEqual(blocked_hit["risk_score"], 100)
+
+        # 5. Medical privacy redaction in SOS SMS payload
+        profile = self.db.get_bundle()["profile"]
+        redacted_sms = build_sos_sms_payload(profile, "Rampur Home", 26.92, 81.19, redact_medical=True, sos_ref="SOS-A1B2")
+        self.assertIn("SOS-A1B2", redacted_sms)
+        self.assertNotIn(profile["abha_id"], redacted_sms)
+        self.assertNotIn("Penicillin", redacted_sms)
+
+    def test_existing_db_migration_and_standalone_js_runtime(self) -> None:
+        # Simulate migrating an older SQLite database missing new columns/tables
+        import sqlite3
+
+        old_db_path = Path(self.tmp.name) / "legacy.db"
+        conn = sqlite3.connect(old_db_path)
+        conn.executescript(
+            """
+            CREATE TABLE citizen_profile (
+                id INTEGER PRIMARY KEY CHECK (id = 1), full_name TEXT, age INTEGER, gender TEXT,
+                blood_group TEXT, abha_id TEXT, pmjay_eligible INTEGER, village_or_city TEXT,
+                allergies_json TEXT, chronic_conditions_json TEXT, trusted_contacts_json TEXT,
+                emergency_note TEXT, updated_at TEXT
+            );
+            CREATE TABLE scam_scans (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, case_id TEXT UNIQUE, input_type TEXT, content TEXT,
+                extracted_url TEXT, screenshot_preview TEXT, verdict TEXT, risk_score INTEGER,
+                indicators_json TEXT, plain_explanation TEXT, hindi_explanation TEXT,
+                report_1930_summary TEXT, case_status TEXT, reported_1930 INTEGER,
+                cyber_ack_number TEXT, upi_utr TEXT, created_at TEXT
+            );
+            CREATE TABLE sos_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, trigger_source TEXT, latitude REAL,
+                longitude REAL, location_label TEXT, sms_payload TEXT, active INTEGER,
+                created_at TEXT, resolved_at TEXT
+            );
+            """
+        )
+        conn.close()
+        migrated = Database(old_db_path)
+        bundle = migrated.get_bundle()
+        self.assertIn("sos_security", bundle)
+        self.assertIn("threat_blocklist", bundle)
+        self.assertIn("safety_checkins", bundle)
+
+        # Execute public/js/standalone_engine.js end-to-end under Node with mocked localStorage
+        import subprocess
+
+        js_probe = """
+        const store = {};
+        globalThis.localStorage = {
+          getItem: (k) => (k in store ? store[k] : null),
+          setItem: (k, v) => { store[k] = String(v); },
+          removeItem: (k) => { delete store[k]; },
+        };
+        import('./public/js/standalone_engine.js').then((mod) => {
+          const h = mod.handleStandaloneRequest;
+          const upi = h('/api/scams/inspect-upi', 'POST', { upi_input: 'upi://pay?pa=kyc@ybl&am=25000&tn=Rs%201%20Verify' });
+          if (upi.verdict !== 'Scam') throw new Error('Expected Scam UPI');
+          h('/api/sos/security', 'POST', { safe_pin: '2468', duress_pin: '9753', pin_lock_enabled: true });
+          const sos = h('/api/sos', 'POST', { silent_mode: true, location_label: 'Sitapur' });
+          const dur = h('/api/sos/resolve', 'POST', { id: sos.id, pin: '9753' });
+          if (!dur.duress_silent || !dur.masked_safe) throw new Error('Expected duress silent');
+          const b1 = h('/api/bundle', 'GET');
+          if (!b1.sos_events.find((x) => x.id === sos.id && x.active === 1 && x.duress_triggered === 1)) {
+            throw new Error('Expected active duress SOS in bundle');
+          }
+          const okRes = h('/api/sos/resolve', 'POST', { id: sos.id, pin: '2468' });
+          if (okRes.duress_silent) throw new Error('Expected real Safe-PIN resolve');
+          const chat1 = h('/api/assistant/chat', 'POST', { message: 'Check scam: Dial *401*9988776655# now' });
+          if (!chat1.reply.includes('SCAM') || !chat1.actions.some((a) => a.mode === 'raksha')) {
+            throw new Error('Expected assistant scam scan in standalone engine');
+          }
+          const chat2 = h('/api/assistant/chat', 'POST', { message: 'Switch to Hindi' });
+          if (!chat2.actions.some((a) => a.type === 'set_lang' && a.lang === 'hi')) {
+            throw new Error('Expected assistant Hindi action');
+          }
+          const reg = h('/api/auth/register', 'POST', { username: 'meera.offline', password: 'StrongPass99!', full_name: 'Meera Devi' });
+          if (!reg.authenticated || !reg.user.space_id.startsWith('USR-')) throw new Error('Expected private standalone registration');
+          const meeraBundle = h('/api/bundle', 'GET');
+          if (meeraBundle.profile.full_name !== 'Meera Devi' || meeraBundle.scam_scans.length !== 0) {
+            throw new Error('Expected isolated personal bundle with zero demo PII');
+          }
+          h('/api/auth/logout', 'POST', {});
+          let blockedIdor = false;
+          try {
+            h(`/api/bundle?space=${reg.user.space_id}`, 'GET');
+          } catch (e) {
+            if (e.status === 403) blockedIdor = true;
+          }
+          if (!blockedIdor) throw new Error('Expected 403 anti-IDOR after logout in standalone mode');
+
+          globalThis.window = {
+            speechSynthesis: {
+              getVoices: () => [
+                { name: 'Microsoft Prabhat Online (Natural) - English (India)', lang: 'en-IN', localService: false },
+                { name: 'Microsoft Neerja Online (Natural) - English (India)', lang: 'en-IN', localService: false },
+                { name: 'Microsoft Madhur Online (Natural) - Hindi (India)', lang: 'hi-IN', localService: false },
+                { name: 'Microsoft Swara Online (Natural) - Hindi (India)', lang: 'hi-IN', localService: false },
+              ],
+            },
+          };
+          Promise.all([
+            import('./public/js/voice.js'),
+          ]).then(([voice]) => {
+            const spoken = voice.humanizeSpeechText('BP 178/102 mmHg, SpO2 91%, check SBAR and ABHA via http://test.xyz');
+            if (!spoken.includes('178 over 102') || !spoken.includes('oxygen level')) {
+              throw new Error('Expected humanized speech normalization: ' + spoken);
+            }
+            const bestEn = voice.pickBestVoice('en-IN');
+            const bestHi = voice.pickBestVoice('hi-IN');
+            if (!bestEn || !bestEn.name.includes('Neerja')) throw new Error('Expected female voice Neerja, got ' + bestEn?.name);
+            if (!bestHi || !bestHi.name.includes('Swara')) throw new Error('Expected female voice Swara, got ' + bestHi?.name);
+            const brief = voice.buildWorkspaceSpeechBrief(b1, 'raksha', 'en');
+            if (!brief.includes('Kamla Devi')) throw new Error('Expected workspace brief');
+            console.log('STANDALONE_JS_OK');
+          });
+        }).catch((e) => { console.error(e); process.exit(1); });
+        """
+        proc = subprocess.run(
+            ["node", "--input-type=module", "-e", js_probe],
+            cwd=str(PROJECT_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+        self.assertIn("STANDALONE_JS_OK", proc.stdout)
 
 
 class RakshaCareLinkSecurityAndApiTests(unittest.TestCase):
@@ -268,6 +443,7 @@ class RakshaCareLinkSecurityAndApiTests(unittest.TestCase):
             "/js/standalone_engine.js",
             "/js/graphics.js",
             "/js/voice.js",
+            "/js/assistant_view.js",
             "/js/home_view.js",
             "/js/monitor_view.js",
             "/js/raksha_view.js",
@@ -387,6 +563,502 @@ class RakshaCareLinkSecurityAndApiTests(unittest.TestCase):
 
         status, _, _ = self._req("/api/demo/reset", method="POST", payload={})
         self.assertEqual(status, 200)
+
+    def test_sos_pin_duress_deadman_upi_and_blocklist_api(self) -> None:
+        self._fetch_csrf()
+
+        # 1. Configure Safe-PIN + Duress PIN + Redaction; ensure matching PINs are rejected
+        status, _, _ = self._req(
+            "/api/sos/security",
+            method="POST",
+            payload={"safe_pin": "1234", "duress_pin": "1234", "pin_lock_enabled": True},
+        )
+        self.assertEqual(status, 400)
+
+        status, sec_raw, _ = self._req(
+            "/api/sos/security",
+            method="POST",
+            payload={"safe_pin": "1234", "duress_pin": "9999", "pin_lock_enabled": True, "redact_medical_sms": True},
+        )
+        self.assertEqual(status, 200)
+        sec_data = json.loads(sec_raw.decode("utf-8"))["sos_security"]
+        self.assertTrue(sec_data["pin_lock_enabled"])
+        self.assertTrue(sec_data["has_duress_pin"])
+        self.assertTrue(sec_data["redact_medical_sms"])
+        self.assertNotIn("safe_pin_hash", sec_data)
+        self.assertNotIn("salt", sec_data)
+
+        # 2. Trigger Silent Covert SOS and verify medical redaction + PIN enforcement
+        status, sos_raw, _ = self._req(
+            "/api/sos",
+            method="POST",
+            payload={"silent_mode": True, "location_label": "Barabanki Market"},
+        )
+        self.assertEqual(status, 201)
+        sos_created = json.loads(sos_raw.decode("utf-8"))
+        sos_id = sos_created["id"]
+        self.assertTrue(sos_created["silent_mode"])
+        self.assertTrue(sos_created["redact_medical"])
+        self.assertNotIn("91-4821-7730-1194", sos_created["sms_payload"])
+
+        # Missing or wrong PIN -> 403
+        status, _, _ = self._req("/api/sos/resolve", method="POST", payload={"id": sos_id, "pin": "0000"})
+        self.assertEqual(status, 403)
+
+        # Duress PIN -> 200 masked_safe=True, while SOS stays active with duress_triggered=1
+        status, dur_raw, _ = self._req("/api/sos/resolve", method="POST", payload={"id": sos_id, "pin": "9999"})
+        self.assertEqual(status, 200)
+        dur_res = json.loads(dur_raw.decode("utf-8"))
+        self.assertTrue(dur_res["masked_safe"])
+        self.assertTrue(dur_res["duress_silent"])
+
+        status, b_raw, _ = self._req("/api/bundle")
+        bundle = json.loads(b_raw.decode("utf-8"))
+        target_sos = next(s for s in bundle["sos_events"] if s["id"] == sos_id)
+        self.assertEqual(target_sos["active"], 1)
+        self.assertEqual(target_sos["duress_triggered"], 1)
+
+        # Real Safe-PIN resolves SOS cleanly
+        status, ok_raw, _ = self._req("/api/sos/resolve", method="POST", payload={"id": sos_id, "pin": "1234"})
+        self.assertEqual(status, 200)
+        self.assertFalse(json.loads(ok_raw.decode("utf-8"))["duress_silent"])
+
+        # 3. Countdown Cancel Duress Trap
+        status, c_raw, _ = self._req("/api/sos/cancel-countdown", method="POST", payload={"pin": "9999"})
+        self.assertEqual(status, 200)
+        c_res = json.loads(c_raw.decode("utf-8"))
+        self.assertTrue(c_res["duress_silent"])
+        status, _, _ = self._req("/api/sos/resolve", method="POST", payload={"id": c_res["sos_id"], "pin": "1234"})
+        self.assertEqual(status, 200)
+
+        # 4. Scam Safe-Hold + Evidence Seal + Blocklist + UPI Auditor
+        status, scam_raw, _ = self._req(
+            "/api/scams/classify",
+            method="POST",
+            payload={"input_type": "SMS", "content": "Dial *401*9988776655# immediately for KYC!"},
+        )
+        self.assertEqual(status, 201)
+        scam_obj = json.loads(scam_raw.decode("utf-8"))
+        self.assertEqual(scam_obj["safe_hold_locked"], 1)
+        self.assertEqual(len(scam_obj["evidence_hash"]), 64)
+
+        status, _, _ = self._req("/api/scams/release-hold", method="POST", payload={"id": scam_obj["id"], "pin": "1234"})
+        self.assertEqual(status, 200)
+
+        status, upi_raw, _ = self._req(
+            "/api/scams/inspect-upi",
+            method="POST",
+            payload={"upi_input": "upi://pay?pa=rbi-refund@ybl&am=15000&tn=Verify%201"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(upi_raw.decode("utf-8"))["verdict"], "Scam")
+
+        status, bl_raw, _ = self._req(
+            "/api/scams/blocklist",
+            method="POST",
+            payload={"indicator_type": "UPI ID", "indicator_value": "rbi-refund@ybl", "reason": "Scam UPI"},
+        )
+        self.assertEqual(status, 201)
+        bl_id = json.loads(bl_raw.decode("utf-8"))["id"]
+        status, _, _ = self._req("/api/scams/blocklist/remove", method="POST", payload={"id": bl_id, "pin": "1234"})
+        self.assertEqual(status, 200)
+
+        # 5. Dead-Man's Check-In Timer: confirm & auto-trigger on expiration
+        status, ck_raw, _ = self._req(
+            "/api/sos/checkin-timer",
+            method="POST",
+            payload={"label": "Unknown Call Watch", "duration_seconds": 300},
+        )
+        self.assertEqual(status, 201)
+        ck_id = json.loads(ck_raw.decode("utf-8"))["id"]
+        status, _, _ = self._req("/api/sos/checkin-confirm", method="POST", payload={"id": ck_id, "pin": "1234"})
+        self.assertEqual(status, 200)
+
+        # Arm an already-expired check-in in DB and confirm /api/bundle auto-fires SOS
+        with self.server.db.connect() as conn:  # type: ignore[attr-defined]
+            conn.execute(
+                """
+                INSERT INTO safety_checkins (label, duration_seconds, expires_at, status, created_at)
+                VALUES ('Overdue Walk', 10, '2020-01-01T00:00:00+00:00', 'ARMED', '2020-01-01T00:00:00+00:00')
+                """
+            )
+        status, b2_raw, _ = self._req("/api/bundle")
+        self.assertEqual(status, 200)
+        b2 = json.loads(b2_raw.decode("utf-8"))
+        self.assertTrue(any("Dead-Man Safety Timer Expired" in s["trigger_source"] and s["active"] == 1 for s in b2["sos_events"]))
+
+        # 6. Brute-force PIN lockout after 5 bad attempts -> 429
+        any_sos_id = next(s["id"] for s in b2["sos_events"] if s["active"] == 1)
+        got_locked = False
+        for _ in range(6):
+            st_code, _, _ = self._req("/api/sos/resolve", method="POST", payload={"id": any_sos_id, "pin": "0000"})
+            if st_code == 429:
+                got_locked = True
+                break
+        self.assertTrue(got_locked)
+
+        # 7. Verify SHA-256 tamper-evident audit chain stays intact across all security actions
+        status, chain_raw, _ = self._req("/api/security/verify-chain", method="POST", payload={})
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(chain_raw.decode("utf-8"))["valid"])
+
+    def test_assistant_actions_app_knowledge_and_internet_lookup(self) -> None:
+        from unittest.mock import patch
+
+        self._fetch_csrf()
+
+        # 1. Capabilities & complete feature knowledge
+        status, cap_raw, _ = self._req("/api/assistant/capabilities")
+        self.assertEqual(status, 200)
+        caps = json.loads(cap_raw.decode("utf-8"))
+        self.assertEqual(caps["name"], "Raksha Mitra")
+        self.assertIn("cloud_tts", caps)
+        self.assertGreaterEqual(len(caps["features_covered"]), 7)
+
+        # Neural TTS returns 501 gracefully when no OPENAI_API_KEY is configured
+        status, _, _ = self._req("/api/assistant/tts", method="POST", payload={"text": "Hello from Raksha Mitra"})
+        self.assertEqual(status, 501)
+
+        status, feat_raw, _ = self._req(
+            "/api/assistant/chat",
+            method="POST",
+            payload={"message": "What can you do? Show all features", "context": {"allow_web": False}},
+        )
+        self.assertEqual(status, 200)
+        feat_reply = json.loads(feat_raw.decode("utf-8"))["reply"]
+        self.assertIn("Raksha Scam", feat_reply)
+        self.assertIn("HL7 FHIR R4", feat_reply)
+        self.assertIn("OWASP WAF", feat_reply)
+
+        # 2. Agentic actions executed directly via assistant
+        status, scam_chat_raw, _ = self._req(
+            "/api/assistant/chat",
+            method="POST",
+            payload={"message": "Check scam: Dial *401*9988776655# immediately for KYC"},
+        )
+        self.assertEqual(status, 200)
+        scam_chat = json.loads(scam_chat_raw.decode("utf-8"))
+        self.assertIn("RKS-", scam_chat["reply"])
+        self.assertTrue(scam_chat["refresh_needed"])
+        self.assertTrue(any(a["type"] == "navigate" and a["mode"] == "raksha" for a in scam_chat["actions"]))
+
+        status, upi_chat_raw, _ = self._req(
+            "/api/assistant/chat",
+            method="POST",
+            payload={"message": "Audit upi://pay?pa=sbi-refund@ybl&am=25000&tn=Verify%201"},
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("SCAM", json.loads(upi_chat_raw.decode("utf-8"))["reply"])
+
+        status, sos_chat_raw, _ = self._req(
+            "/api/assistant/chat",
+            method="POST",
+            payload={"message": "Send silent SOS right now"},
+        )
+        self.assertEqual(status, 200)
+        sos_chat = json.loads(sos_chat_raw.decode("utf-8"))
+        self.assertIn("SOS-", sos_chat["reply"])
+        self.assertTrue(sos_chat["refresh_needed"])
+
+        status, res_chat_raw, _ = self._req(
+            "/api/assistant/chat",
+            method="POST",
+            payload={"message": "Resolve active SOS"},
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("resolved", json.loads(res_chat_raw.decode("utf-8"))["reply"].lower())
+
+        status, hosp_chat_raw, _ = self._req(
+            "/api/assistant/chat",
+            method="POST",
+            payload={"message": "Find best hospital for Cardiology blood B+"},
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("District Civil Hospital ER", json.loads(hosp_chat_raw.decode("utf-8"))["reply"])
+
+        status, vit_chat_raw, _ = self._req(
+            "/api/assistant/chat",
+            method="POST",
+            payload={"message": "Log vitals BP 134/82 SpO2 97 sugar 122"},
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("GREEN", json.loads(vit_chat_raw.decode("utf-8"))["reply"])
+
+        status, ui_chat_raw, _ = self._req(
+            "/api/assistant/chat",
+            method="POST",
+            payload={"message": "Read this page aloud"},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(any(a["type"] == "read_aloud" for a in json.loads(ui_chat_raw.decode("utf-8"))["actions"]))
+
+        # 2b. Senior guided tour & multi-turn enquiring scam inspection
+        status, tour_raw, _ = self._req(
+            "/api/assistant/chat",
+            method="POST",
+            payload={"message": "Start the senior guided app tour"},
+        )
+        self.assertEqual(status, 200)
+        tour_res = json.loads(tour_raw.decode("utf-8"))
+        self.assertTrue(any(a["type"] == "start_tour" for a in tour_res["actions"]))
+
+        status, enq1_raw, _ = self._req(
+            "/api/assistant/chat",
+            method="POST",
+            payload={"message": "I got a suspicious scam message, can you check it?"},
+        )
+        self.assertEqual(status, 200)
+        enq1 = json.loads(enq1_raw.decode("utf-8"))
+        self.assertEqual((enq1.get("pending_enquiry") or {}).get("type"), "awaiting_scam_material")
+
+        status, enq2_raw, _ = self._req(
+            "/api/assistant/chat",
+            method="POST",
+            payload={"message": "https://sbi-kyc-reward.xyz/verify Urgent block tonight"},
+        )
+        self.assertEqual(status, 200)
+        enq2 = json.loads(enq2_raw.decode("utf-8"))
+        self.assertIn("RKS-", enq2["reply"])
+        self.assertEqual((enq2.get("pending_enquiry") or {}).get("type"), "awaiting_scam_impact")
+
+        status, enq3_raw, _ = self._req(
+            "/api/assistant/chat",
+            method="POST",
+            payload={"message": "No, I have not clicked or shared any OTP"},
+        )
+        self.assertEqual(status, 200)
+        enq3 = json.loads(enq3_raw.decode("utf-8"))
+        self.assertIsNone(enq3.get("pending_enquiry"))
+        self.assertIn("protected", enq3["reply"].lower())
+
+        # 3. Live internet knowledge lookup (mocking Wikipedia OpenSearch + Summary responses)
+        class FakeResp:
+            def __init__(self, obj: object) -> None:
+                self._raw = json.dumps(obj).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self) -> "FakeResp":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        def fake_urlopen(req: urllib.request.Request, timeout: float = 3.0) -> FakeResp:
+            url = req.full_url
+            if "opensearch" in url:
+                return FakeResp(["Clopidogrel", ["Clopidogrel"]])
+            return FakeResp(
+                {
+                    "title": "Clopidogrel",
+                    "extract": "Clopidogrel is an antiplatelet medication used to reduce the risk of heart disease and stroke.",
+                    "content_urls": {"desktop": {"page": "https://en.wikipedia.org/wiki/Clopidogrel"}},
+                }
+            )
+
+        with patch("raksha_carelink.assistant.urllib.request.urlopen", side_effect=fake_urlopen):
+            status, web_raw, _ = self._req(
+                "/api/assistant/chat",
+                method="POST",
+                payload={"message": "What is Clopidogrel?", "context": {"allow_web": True}},
+            )
+            self.assertEqual(status, 200)
+            web_res = json.loads(web_raw.decode("utf-8"))
+            self.assertIn("antiplatelet medication", web_res["reply"])
+            self.assertTrue(any(c["url"] == "https://en.wikipedia.org/wiki/Clopidogrel" for c in web_res["citations"]))
+
+            class FakeAudioResp:
+                def read(self) -> bytes:
+                    return b"ID3_FAKE_MP3"
+
+                def __enter__(self) -> "FakeAudioResp":
+                    return self
+
+                def __exit__(self, *args: object) -> None:
+                    return None
+
+            old_oai = os.environ.get("OPENAI_API_KEY")
+            os.environ["OPENAI_API_KEY"] = "test-key"
+            try:
+                with patch("raksha_carelink.assistant.urllib.request.urlopen", return_value=FakeAudioResp()):
+                    st_tts, raw_tts, hdr_tts = self._req(
+                        "/api/assistant/tts",
+                        method="POST",
+                        payload={"text": "Hello from Raksha Mitra", "speed": 1.0},
+                    )
+                    self.assertEqual(st_tts, 200)
+                    self.assertEqual(hdr_tts.get("Content-Type"), "audio/mpeg")
+                    self.assertEqual(raw_tts, b"ID3_FAKE_MP3")
+            finally:
+                if old_oai is None:
+                    os.environ.pop("OPENAI_API_KEY", None)
+                else:
+                    os.environ["OPENAI_API_KEY"] = old_oai
+
+    def test_multi_user_profile_isolation_and_enhanced_firewall(self) -> None:
+        # 1. Helper for a second isolated user session
+        def make_client() -> tuple[http.cookiejar.CookieJar, urllib.request.OpenerDirector, str]:
+            cj = http.cookiejar.CookieJar()
+            op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+            with op.open(f"http://127.0.0.1:{self.port}/api/security/csrf", timeout=5) as resp:
+                tok = json.loads(resp.read().decode("utf-8"))["csrf_token"]
+            return cj, op, tok
+
+        def call_as(op: urllib.request.OpenerDirector, tok: str, path: str, method: str = "GET", payload: dict | None = None) -> tuple[int, dict, dict[str, str]]:
+            data = json.dumps(payload).encode("utf-8") if payload is not None else None
+            hdrs: dict[str, str] = {}
+            if payload is not None:
+                hdrs["Content-Type"] = "application/json"
+            if method in ("POST", "PATCH"):
+                hdrs["X-CSRF-Token"] = tok
+            req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=data, headers=hdrs, method=method)
+            try:
+                with op.open(req, timeout=5) as resp:
+                    return resp.status, json.loads(resp.read().decode("utf-8")), dict(resp.headers)
+            except urllib.error.HTTPError as err:
+                raw = err.read()
+                rhdrs = dict(err.headers)
+                err.close()
+                return err.code, json.loads(raw.decode("utf-8")) if raw else {}, rhdrs
+
+        _, op_a, tok_a = make_client()
+        _, op_b, tok_b = make_client()
+        _, op_anon, tok_anon = make_client()
+
+        # Weak password rejected
+        st, _, _ = call_as(op_a, tok_a, "/api/auth/register", "POST", {"username": "meera.s", "password": "password", "full_name": "Meera Sharma"})
+        self.assertEqual(st, 400)
+
+        # User A registers isolated profile
+        st, reg_a, _ = call_as(
+            op_a,
+            tok_a,
+            "/api/auth/register",
+            "POST",
+            {"username": "meera.s", "password": "StrongPass99!", "full_name": "Meera Sharma", "blood_group": "AB+", "age": 52},
+        )
+        self.assertEqual(st, 201)
+        space_a = reg_a["user"]["space_id"]
+        rec_a = reg_a["recovery_code"]
+        self.assertTrue(space_a.startswith("USR-"))
+        self.assertTrue(rec_a.startswith("RCV-"))
+
+        # User A sees ONLY Meera Sharma and zero Kamla Devi demo data
+        st, bun_a, _ = call_as(op_a, tok_a, "/api/bundle")
+        self.assertEqual(st, 200)
+        self.assertEqual(bun_a["profile"]["full_name"], "Meera Sharma")
+        self.assertEqual(len(bun_a["scam_scans"]), 0)
+        call_as(op_a, tok_a, "/api/sos", "POST", {"silent_mode": True, "location_label": "Meera Secret Home"})
+
+        # User B registers completely separate isolated profile
+        st, reg_b, _ = call_as(
+            op_b,
+            tok_b,
+            "/api/auth/register",
+            "POST",
+            {"username": "rajesh.k", "password": "RajeshPass42!", "full_name": "Rajesh Kumar", "blood_group": "O-"},
+        )
+        self.assertEqual(st, 201)
+        space_b = reg_b["user"]["space_id"]
+        self.assertNotEqual(space_a, space_b)
+
+        st, bun_b, _ = call_as(op_b, tok_b, "/api/bundle")
+        self.assertEqual(st, 200)
+        self.assertEqual(bun_b["profile"]["full_name"], "Rajesh Kumar")
+        self.assertEqual(len(bun_b["sos_events"]), 0)
+
+        # Anti-IDOR checks: User B, anonymous user, and workspace creation CANNOT touch User A's USR-* vault
+        st, _, _ = call_as(op_b, tok_b, f"/api/bundle?space={space_a}")
+        self.assertEqual(st, 403)
+        st, _, _ = call_as(op_b, tok_b, f"/api/sos?space={space_a}", "POST", {"location_label": "Hijack"})
+        self.assertEqual(st, 403)
+        st, _, _ = call_as(op_anon, tok_anon, f"/api/bundle?space={space_a}")
+        self.assertEqual(st, 403)
+        st, _, _ = call_as(op_anon, tok_anon, "/api/workspaces/create", "POST", {"space_id": space_a})
+        self.assertEqual(st, 403)
+        st, _, _ = call_as(op_a, tok_a, "/api/pairing-qr.svg")
+        self.assertEqual(st, 403)
+
+        # Password recovery rotates password + invalidates older session cookies
+        st, _, _ = call_as(op_anon, tok_anon, "/api/auth/recover", "POST", {"username": "meera.s", "recovery_code": rec_a, "new_password": "NewStrong77!"})
+        self.assertEqual(st, 200)
+        st, _, _ = call_as(op_a, tok_a, f"/api/bundle?space={space_a}")
+        self.assertEqual(st, 403)
+
+        # Re-login with new password works; 5 bad logins trigger 429 lockout on fresh client
+        st, _, _ = call_as(op_a, tok_a, "/api/auth/login", "POST", {"username": "meera.s", "password": "NewStrong77!"})
+        self.assertEqual(st, 200)
+        _, op_brute, tok_brute = make_client()
+        got_429 = False
+        for _ in range(6):
+            st_b, _, _ = call_as(op_brute, tok_brute, "/api/auth/login", "POST", {"username": "rajesh.k", "password": "WrongPassword99"})
+            if st_b == 429:
+                got_429 = True
+                break
+        self.assertTrue(got_429)
+
+        # 2. Enhanced Firewall & Anti-Malware Upload Guard (on fresh server with higher quarantine threshold)
+        tmp2 = tempfile.TemporaryDirectory()
+        fw_srv = create_server(
+            host="127.0.0.1",
+            port=0,
+            db_path=Path(tmp2.name) / "fw.db",
+            public_dir=PUBLIC_DIR,
+            quarantine_threshold=3,
+        )
+        fw_thread = threading.Thread(target=fw_srv.serve_forever, daemon=True)
+        fw_thread.start()
+        try:
+            cj_f = http.cookiejar.CookieJar()
+            op_f = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj_f))
+            with op_f.open(f"http://127.0.0.1:{fw_srv.server_port}/api/security/csrf", timeout=5) as r:
+                tok_f = json.loads(r.read().decode("utf-8"))["csrf_token"]
+
+            def fw_post(payload: dict) -> tuple[int, dict[str, str]]:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{fw_srv.server_port}/api/scams/classify",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-CSRF-Token": tok_f},
+                    method="POST",
+                )
+                try:
+                    with op_f.open(req, timeout=5) as resp:
+                        return resp.status, dict(resp.headers)
+                except urllib.error.HTTPError as err:
+                    hdrs = dict(err.headers)
+                    err.close()
+                    return err.code, hdrs
+
+            # Valid 1x1 PNG upload passes cleanly
+            valid_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+            st_ok, _ = fw_post({"content": "Normal clinic receipt", "screenshot_preview": f"data:image/png;base64,{valid_png_b64}"})
+            self.assertEqual(st_ok, 201)
+
+            # Strike 1: Fake SVG XSS upload -> MALWARE_UPLOAD_GUARD
+            st1, h1 = fw_post({"content": "test", "screenshot_preview": "data:image/svg+xml;base64,PHN2Zz4="})
+            self.assertEqual(st1, 403)
+            self.assertEqual(h1.get("X-WAF-Blocked"), "MALWARE_UPLOAD_GUARD")
+
+            # Strike 2: PE .exe executable (MZ header) disguised as PNG -> MALWARE_UPLOAD_GUARD
+            mz_b64 = "TVqQAAMAAAAEAAAA//8AALgAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            st2, h2 = fw_post({"content": "test", "screenshot_preview": f"data:image/png;base64,{mz_b64}"})
+            self.assertEqual(st2, 403)
+            self.assertEqual(h2.get("X-WAF-Blocked"), "MALWARE_UPLOAD_GUARD")
+
+            # Strike 3: SSRF internal metadata probe -> triggers 3-strike IP Quarantine
+            st3, h3 = fw_post({"content": "http://169.254.169.254/latest/meta-data"})
+            self.assertEqual(st3, 403)
+            self.assertEqual(h3.get("X-WAF-Blocked"), "SSRF_PROBE")
+
+            # Next clean request from quarantined IP is automatically blocked by Adaptive Firewall
+            st_q, hq = fw_post({"content": "Normal message after attack"})
+            self.assertEqual(st_q, 403)
+            self.assertEqual(hq.get("X-WAF-Blocked"), "FIREWALL_IP_QUARANTINE")
+        finally:
+            fw_srv.shutdown()
+            fw_srv.server_close()
+            tmp2.cleanup()
 
     def test_multi_family_workspaces_and_telemetry_isolation(self) -> None:
         self._fetch_csrf()

@@ -5,17 +5,40 @@ from __future__ import annotations
 SCAM_PATTERNS: list[tuple[str, int, str]] = [
     (r"\b(otp|cvv|pin|mpin|upi ?pin|atm ?pin)\b", 42, "Requests Secret OTP / Banking PIN"),
     (r"\b(anydesk|teamviewer|quicksupport|rustdesk|screen ?share)\b", 48, "Remote Screen-Share Takeover Trap"),
-    (r"\b(abha|ayushman|pm-?jay|kyc|aadhaar|pan ?card|e-?challan|electricity.*disconnect)\b", 28, "Government / Bank / Utility Impersonation"),
+    (r"\b(abha|ayushman|pm-?jay|kyc|aadhaar|pan ?card|e-?challan|electricity.*disconnect|jeevan ?pramaan|pension)\b", 28, "Government / Bank / Utility Impersonation"),
     (r"\b(digital ?arrest|cbi|ncb|customs|parcel seized|drugs found|police ?case|warrant)\b", 44, "Fear / Digital Arrest Extortion Script"),
-    (r"\b(urgent|within \d+ ?(hour|hr|min)|immediately|last warning|cancel|freeze|suspend|block)\b", 24, "Artificial Panic Deadline"),
+    (r"\b(urgent(?:ly)?|within \d+ ?(hour|hr|min)|immediately|last warning|cancel|freeze|suspend|block)\b", 24, "Artificial Panic Deadline"),
     (r"\b(don'?t tell|keep secret|stay on (?:the )?call|do not disconnect|no family)\b", 36, "Isolation & Secrecy Coercion"),
     (r"\b(lottery|cashback|won rs|claim reward|refund.*click|prize)\b", 26, "Fake Refund / Prize Lure"),
-    (r"\.apk\b", 55, "Malicious Android .apk Sideloading Trap"),
+    (r"(\*401\*|\*\*21\*|\*\*61\*|\*\*67\*|call ?forward(?:ing)?|divert.*otp)", 58, "USSD Call-Forwarding / OTP Hijack Trap (*401*/**21*)"),
+    (r"\b(lost (?:my )?phone|calling from (?:friend|new|hospital) number|don'?t call my old number)\b", 42, "Voice-Clone / Impersonated Relative Emergency Lure"),
+    (r"\b(telegram.*task|like and earn|prepaid task|double.*money|guaranteed.*profit)\b", 36, "Fake Task / Telegram Investment Fraud"),
+    (r"\b(fedex|dhl|blue ?dart)\b.*\b(parcel|customs|illegal|aadhaar|seized)\b", 45, "Fake Courier / Customs Parcel Extortion"),
+    (r"\.(?:apk|exe|bat|scr|vbs|ps1|msi)\b", 55, "Malicious Executable / .apk Sideloading Trap"),
 ]
 
-SUSPICIOUS_TLDS = (".xyz", ".top", ".tk", ".ml", ".ga", ".cf", ".click", ".info", ".co")
-URL_SHORTENERS = ("bit.ly", "tinyurl.com", "t.co", "cutt.ly", "rb.gy", "is.gd")
-SPOOF_KEYWORDS = ("sbi", "hdfc", "icici", "axis", "abha", "pmjay", "ayushman", "rbi", "police", "kyc", "upi")
+SUSPICIOUS_TLDS = (".xyz", ".top", ".tk", ".ml", ".ga", ".cf", ".click", ".info", ".co", ".buzz", ".loan", ".work")
+URL_SHORTENERS = ("bit.ly", "tinyurl.com", "t.co", "cutt.ly", "rb.gy", "is.gd", "shorturl.at", "ow.ly")
+SPOOF_KEYWORDS = ("sbi", "hdfc", "icici", "axis", "abha", "pmjay", "ayushman", "rbi", "police", "kyc", "upi", "uidai", "trai", "customs")
+OFFICIAL_DOMAINS = (
+    "sbi.co.in",
+    "onlinesbi.sbi",
+    "hdfcbank.com",
+    "icicibank.com",
+    "axisbank.com",
+    "abdm.gov.in",
+    "nha.gov.in",
+    "pmjay.gov.in",
+    "uidai.gov.in",
+    "cybercrime.gov.in",
+    "sancharsaathi.gov.in",
+    "npci.org.in",
+    "digilocker.gov.in",
+    "gov.in",
+    "nic.in",
+)
+UPI_CONSUMER_HANDLES = ("@ybl", "@oksbi", "@okaxis", "@okicici", "@okhdfcbank", "@paytm", "@ibl", "@axl", "@upi", "@apl")
+DANGEROUS_EXTENSIONS = (".apk", ".exe", ".bat", ".scr", ".vbs", ".ps1", ".msi")
 
 SPOOF_CALL_PREFIXES = ("+92", "+44", "+1", "+855", "+66", "+84", "0092", "0044")
 TELEMARKETER_PREFIXES = ("140", "+91140", "+91-140")
@@ -51,6 +74,20 @@ SENIOR_SCAM_QUIZ: list[dict[str, object]] = [
         "hindi_prompt": "'AD-SBIINB-S' से सामान्य मैसेज आता है कि आपका मासिक स्टेटमेंट आधिकारिक बैंक ऐप में उपलब्ध है (कोई जल्दबाज़ी लिंक नहीं)।",
         "answer": "SAFE",
         "lesson": "SAFE PATTERN: Verified '-S' / '-T' / '-G' header, zero panic deadline, and directs you to open your official app yourself.",
+    },
+    {
+        "id": "q4",
+        "prompt": "A caller claims to be a courier/telecom officer and asks you to dial '*401*9876543210#' on your keypad to reactivate parcel delivery.",
+        "hindi_prompt": "कॉल करने वाला कूरियर या टेलीकॉम अधिकारी बनकर कहता है कि डिलीवरी चालू करने के लिए '*401*9876543210#' डायल करें।",
+        "answer": "SCAM",
+        "lesson": "TRAP! Dialing *401* or **21* forwards ALL your incoming calls and bank OTPs to the scammer! Dial ##002# immediately to cancel call forwarding.",
+    },
+    {
+        "id": "q5",
+        "prompt": "A 'Police Video Call' orders you to lock your door, stay on video, and NOT tell your family while paying a 'security verification deposit'.",
+        "hindi_prompt": "वीडियो कॉल पर नकली पुलिस कहती है कि दरवाज़ा बंद रखें, परिवार को कुछ न बताएं और 'वेरिफिकेशन डिपॉज़िट' तुरंत भेजें।",
+        "answer": "SCAM",
+        "lesson": "TRAP! Real police NEVER conduct 'Digital Arrest' on WhatsApp/Skype or demand secrecy from family. Use Raksha Silent SOS or Duress PIN immediately!",
     },
 ]
 
