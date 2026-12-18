@@ -1115,6 +1115,222 @@ body.high-contrast .asst-user .asst-bubble {
   color: #000000;
 }
 
+/* Interactive Enquiring Suggestion Pills */
+.asst-sug-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-top: 0.55rem;
+}
+
+.asst-sug-btn {
+  border: 1px solid #bfdbfe;
+  background: #eff6ff;
+  color: #163b84;
+  border-radius: 999px;
+  padding: 0.34rem 0.72rem;
+  font-size: 0.78rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.asst-sug-btn:hover {
+  background: #163b84;
+  color: #ffffff;
+  border-color: #163b84;
+}
+
+body.high-contrast .asst-sug-btn {
+  background: #1f2937;
+  color: #facc15;
+  border-color: #facc15;
+}
+
+/* Senior Citizen Guided Tour Spotlight & Overlay */
+.tour-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 260;
+  pointer-events: auto;
+}
+
+.tour-overlay.hidden {
+  display: none;
+}
+
+.tour-backdrop-dim {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.58);
+}
+
+.tour-backdrop-dim.hidden {
+  display: none;
+}
+
+.tour-spotlight {
+  position: fixed;
+  border-radius: 18px;
+  border: 3px solid #facc15;
+  box-shadow: 0 0 0 9999px rgba(15, 23, 42, 0.58), 0 0 28px rgba(250, 204, 21, 0.48);
+  pointer-events: none;
+  transition: all 0.25s ease;
+  z-index: 261;
+}
+
+.tour-spotlight.hidden {
+  display: none;
+}
+
+.tour-card {
+  position: fixed;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  width: min(560px, calc(100vw - 24px));
+  background: #ffffff;
+  color: #0f172a;
+  border: 2px solid #163b84;
+  border-radius: 22px;
+  padding: 1.05rem 1.2rem;
+  box-shadow: 0 24px 60px rgba(15, 23, 42, 0.34);
+  z-index: 265;
+}
+
+.tour-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.55rem;
+}
+
+.tour-badge {
+  background: #163b84;
+  color: #ffffff;
+  font-size: 0.74rem;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  padding: 0.26rem 0.65rem;
+  border-radius: 999px;
+}
+
+.tour-top-btns {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.tour-mini-btn {
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #1e293b;
+  border-radius: 999px;
+  padding: 0.28rem 0.62rem;
+  font-size: 0.76rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.tour-mini-btn.active {
+  background: #dbeafe;
+  color: #163b84;
+  border-color: #93c5fd;
+}
+
+.tour-close-x {
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #0f172a;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.tour-dots {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.32rem;
+  margin-bottom: 0.6rem;
+}
+
+.tour-dot {
+  border: 1px solid #cbd5e1;
+  background: #f1f5f9;
+  color: #475569;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  font-size: 0.74rem;
+  font-weight: 800;
+  cursor: pointer;
+  padding: 0;
+}
+
+.tour-dot.active {
+  background: #163b84;
+  color: #ffffff;
+  border-color: #163b84;
+}
+
+.tour-dot.done {
+  background: #dcfce7;
+  color: #15803d;
+  border-color: #86efac;
+}
+
+.tour-step-title {
+  margin: 0 0 0.4rem;
+  font-size: 1.18rem;
+  font-weight: 900;
+  color: #0f172a;
+}
+
+.tour-step-body {
+  margin: 0 0 0.55rem;
+  font-size: 0.96rem;
+  line-height: 1.52;
+  color: #1e293b;
+}
+
+.tour-step-tip {
+  background: #edf3fc;
+  border: 1px solid #c7d9fa;
+  border-radius: 12px;
+  padding: 0.52rem 0.72rem;
+  font-size: 0.85rem;
+  font-weight: 700;
+  color: #163b84;
+  margin-bottom: 0.85rem;
+}
+
+.tour-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+body.high-contrast .tour-card {
+  background: #111827;
+  color: #ffffff;
+  border-color: #facc15;
+}
+
+body.high-contrast .tour-step-title,
+body.high-contrast .tour-step-body {
+  color: #ffffff;
+}
+
+body.high-contrast .tour-step-tip {
+  background: #1f2937;
+  color: #facc15;
+  border-color: #facc15;
+}
+
 @media print {
   .no-print { display: none !important; }
   body { background: #fff; }

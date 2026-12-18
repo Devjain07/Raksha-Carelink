@@ -19,6 +19,7 @@ import { renderRakshaView } from "./raksha_view.js";
 import { renderRecoveryView } from "./recovery_view.js";
 import { renderReferralView } from "./referral_view.js";
 import { renderSecurityView } from "./security_view.js";
+import { startGuidedTour } from "./tour_guide.js";
 import {
   buildWorkspaceSpeechBrief,
   isSpeaking,
@@ -267,7 +268,16 @@ function setMode(mode) {
     b.classList.toggle("active", b.getAttribute("data-mode") === mode);
   });
   window.scrollTo({ top: 0, behavior: "smooth" });
-  renderCurrentView();
+  return renderCurrentView();
+}
+
+function getTourCtx() {
+  return {
+    lang: currentLang,
+    mode: currentMode,
+    toast,
+    setMode,
+  };
 }
 
 async function renderCurrentView() {
@@ -289,6 +299,7 @@ async function renderCurrentView() {
     openProfileModal,
     openWorkspaceModal,
     openAuthModal,
+    startGuidedTour: (opts = {}) => startGuidedTour({ getCtx: getTourCtx, ...opts }),
     toggleAutoBeacon,
     isAutoBeaconEnabled,
   };
@@ -665,9 +676,11 @@ function setupControls() {
   });
 
   const btnLang = document.getElementById("btn-lang");
+  const btnTour = document.getElementById("btn-tour");
   const syncLang = () => {
     btnLang.textContent = currentLang === "hi" ? "हिन्दी Active" : "EN / हिन्दी";
     btnLang.classList.toggle("active", currentLang === "hi");
+    if (btnTour) btnTour.textContent = currentLang === "hi" ? "ऐप गाइड" : "Guide Me";
   };
   const setLang = (lang) => {
     currentLang = lang === "hi" ? "hi" : "en";
@@ -677,6 +690,9 @@ function setupControls() {
   };
   syncLang();
   btnLang.addEventListener("click", () => setLang(currentLang === "en" ? "hi" : "en"));
+  if (btnTour) {
+    btnTour.addEventListener("click", () => startGuidedTour({ getCtx: getTourCtx }));
+  }
 
   const btnFont = document.getElementById("btn-font");
   const setFontXl = (enable) => {
@@ -728,6 +744,7 @@ function setupControls() {
     openSosCountdown,
     openProfileModal,
     openWorkspaceModal,
+    startGuidedTour: (opts = {}) => startGuidedTour({ getCtx: getTourCtx, ...opts }),
     maskSosId: (id) => addMaskedId("sos", id),
     setSiren: (enable) => {
       if (Boolean(enable) !== isSirenActive()) toggleSiren();

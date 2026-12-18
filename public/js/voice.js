@@ -38,14 +38,15 @@ export function isSpeaking() {
 export function getVoicePrefs() {
   try {
     return {
-      rate: 0.98,
-      pitch: 1.04,
+      rate: 0.97,
+      pitch: 1.05,
+      vocalTone: "warm",
       genderPref: "female",
       voiceName: "",
       ...JSON.parse(localStorage.getItem(VOICE_PREF_KEY) || "{}"),
     };
   } catch {
-    return { rate: 0.98, pitch: 1.04, genderPref: "female", voiceName: "" };
+    return { rate: 0.97, pitch: 1.05, vocalTone: "warm", genderPref: "female", voiceName: "" };
   }
 }
 
@@ -82,24 +83,26 @@ function scoreVoice(voice, targetLang) {
   if (name.includes("google")) score += 90;
   if (!voice.localService) score += 25;
 
-  // Strongly prioritize studio conversational female voices matching Antigravity assistant cadence
-  const studioAntigravityVoices = ["ava", "aria", "jenny", "neerja", "swara", "sonia", "samantha"];
+  // Strongly prioritize studio conversational female voices matching warm human cadence
+  const studioAntigravityVoices = [
+    "ava", "aria", "jenny", "neerja", "swara", "sonia", "samantha", "google uk english female", "google us english",
+  ];
   const femaleNaturalNames = [
-    "neerja", "swara", "heera", "veena", "lekha", "kalpana", "aditi", "kajal", "raveena",
-    "aria", "jenny", "sonia", "libby", "ava", "emma", "michelle", "clara", "natasha",
+    "neerja", "swara", "heera", "veena", "lekha", "kalpana", "aditi", "kajal", "raveena", "shreya", "ananya",
+    "aria", "jenny", "sonia", "libby", "ava", "emma", "michelle", "clara", "natasha", "victoria", "allison",
     "samantha", "karen", "serena", "tessa", "moira", "fiona", "zira", "susan", "female",
   ];
   const maleNames = [
-    "prabhat", "madhur", "hemant", "rishi", "david", "mark", "guy", "george",
-    "daniel", "ryan", "christopher", "eric", "steffan", "liam", "male",
+    "prabhat", "madhur", "hemant", "rishi", "ravi", "david", "mark", "guy", "george",
+    "daniel", "ryan", "christopher", "eric", "steffan", "liam", "brian", "andrew", "roger", "james", "male",
   ];
-  if (studioAntigravityVoices.some((p) => name.includes(p))) score += 45;
-  if (femaleNaturalNames.some((p) => name.includes(p))) score += 110;
-  if (maleNames.some((m) => name.includes(m))) score -= 95;
-  if (baseWant === "hi" && name.includes("google")) score += 50; // Google हिन्दी default is female
+  if (studioAntigravityVoices.some((p) => name.includes(p))) score += 60;
+  if (femaleNaturalNames.some((p) => name.includes(p))) score += 125;
+  if (maleNames.some((m) => name.includes(m))) score -= 220;
+  if (baseWant === "hi" && name.includes("google")) score += 65; // Google हिन्दी default is female
 
   // Penalize legacy robotic synthesizers
-  if (name.includes("espeak") || name.includes("festival") || name.includes("mbrola")) score -= 120;
+  if (name.includes("espeak") || name.includes("festival") || name.includes("mbrola") || name.includes("pico")) score -= 200;
   if (voice.default) score += 4;
 
   return score;
@@ -138,8 +141,12 @@ export function listVoicesForLang(lang = "en-IN") {
 
 export function humanizeSpeechText(rawText, lang = "en-IN") {
   let txt = String(rawText || "")
+    .replace(/[✓✅⚠️🛡🌐↗🔍💬📋🔊▶🔇]/gu, " ")
+    .replace(/[\u{1F300}-\u{1FAFF}]/gu, " ")
     .replace(/[`*_#]/g, " ")
     .replace(/^\s*[-•]\s+/gm, "")
+    .replace(/\n{2,}/g, ". \n")
+    .replace(/\r?\n/g, ". ")
     .replace(/https?:\/\/[^\s]+/gi, (u) => {
       try {
         const host = new URL(u).hostname.replace(/^www\./, "");
@@ -148,11 +155,19 @@ export function humanizeSpeechText(rawText, lang = "en-IN") {
         return "web link";
       }
     })
+    .replace(/upi:\/\/[^\s]+/gi, "U-P-I payment link")
+    .replace(/₹\s?([\d,]+(?:\.\d+)?)/g, "$1 rupees")
+    .replace(/\b(?:Rs\.?|INR)\s*([\d,]+(?:\.\d+)?)/gi, "$1 rupees")
     .replace(/\b(\d{2,3})\/(\d{2,3})\b/g, "$1 over $2")
+    .replace(/\s*[—–]\s*/g, ", ")
     .replace(/:\s+/g, ", ")
+    .replace(/\(([^)]+)\)/g, ", $1, ")
     .replace(/\s*→\s*/g, " to ")
     .replace(/\s*•\s*/g, ". ")
-    .replace(/\s*\|\s*/g, ". ");
+    .replace(/\s*\|\s*/g, ". ")
+    .replace(/\*401\*/g, "star 4 0 1 star")
+    .replace(/\*\*21\*/g, "star star 2 1 star")
+    .replace(/##002#/g, "hash hash 0 0 2 hash");
 
   if (!lang.toLowerCase().startsWith("hi")) {
     const replacements = [
@@ -174,11 +189,23 @@ export function humanizeSpeechText(rawText, lang = "en-IN") {
       [/\bOTP\b/gi, "O-T-P"],
       [/\bUPI\b/gi, "U-P-I"],
       [/\bUTR\b/gi, "U-T-R reference"],
+      [/\bRKS-/g, "case R-K-S "],
+      [/\bRCL-/g, "referral R-C-L "],
+      [/\bTRAI\b/g, "T-R-A-I"],
+      [/\bKYC\b/g, "K-Y-C"],
+      [/\bSMS\b/g, "S-M-S"],
+      [/\bQR\b/g, "Q-R"],
+      [/\bPIN\b/g, "pin"],
+      [/\bURL\b/g, "web link"],
       [/\bACK\b/g, "acknowledgement"],
       [/\bNACK\b/g, "redirect notice"],
       [/\b1930\b/g, "19 30"],
+      [/\b14567\b/g, "1 4 5 6 7"],
+      [/\b1098\b/g, "10 98"],
       [/\b112\b/g, "1 1 2"],
       [/\b108\b/g, "1 0 8"],
+      [/\b181\b/g, "1 8 1"],
+      [/\.gov\.in\b/gi, " dot gov dot in"],
       [/\.apk\b/gi, " dot A-P-K file"],
     ];
     for (const [pat, rep] of replacements) {
@@ -186,42 +213,84 @@ export function humanizeSpeechText(rawText, lang = "en-IN") {
     }
   }
 
-  return txt.replace(/\s+/g, " ").trim();
+  return txt
+    .replace(/\.\s*\./g, ".")
+    .replace(/,\s*,/g, ",")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
-function chunkTextForSpeech(text, maxLen = 175) {
+function splitHumanSpeechSegments(text, maxLen = 135) {
   const sentences = text
     .split(/(?<=[.!?।])\s+/)
     .map((s) => s.trim())
     .filter(Boolean);
-  const chunks = [];
-  let buf = "";
+  const segments = [];
 
-  for (const s of sentences) {
-    if ((buf + " " + s).trim().length <= maxLen) {
-      buf = (buf + " " + s).trim();
-    } else {
-      if (buf) chunks.push(buf);
-      if (s.length <= maxLen) {
-        buf = s;
+  for (const sentence of sentences) {
+    if (sentence.length <= maxLen) {
+      segments.push({ text: sentence, boundaryPause: 250 });
+      continue;
+    }
+    const parts = sentence.split(/(?<=[,;:])\s+/).filter(Boolean);
+    let buf = "";
+    for (let i = 0; i < parts.length; i += 1) {
+      const part = parts[i];
+      if ((buf + " " + part).trim().length <= maxLen) {
+        buf = (buf + " " + part).trim();
       } else {
-        // Split very long clauses on commas/semicolons for natural breathing pauses
-        const parts = s.split(/(?<=[,;:])\s+/);
-        let sub = "";
-        for (const p of parts) {
-          if ((sub + " " + p).trim().length <= maxLen) {
-            sub = (sub + " " + p).trim();
-          } else {
-            if (sub) chunks.push(sub);
-            sub = p.slice(0, maxLen);
-          }
-        }
-        buf = sub;
+        if (buf) segments.push({ text: buf, boundaryPause: 120 });
+        buf = part.length <= maxLen ? part : part.slice(0, maxLen);
       }
     }
+    if (buf) segments.push({ text: buf, boundaryPause: 250 });
   }
-  if (buf) chunks.push(buf);
-  return chunks;
+  return segments;
+}
+
+function analyzeClauseVocalics(clauseText, baseRate, basePitch, vocalTone, idx, total) {
+  const low = clauseText.toLowerCase();
+  let toneRate = baseRate;
+  let tonePitch = basePitch;
+
+  if (vocalTone === "gentle") {
+    toneRate *= 0.94;
+    tonePitch = Math.max(0.96, basePitch - 0.03);
+  } else if (vocalTone === "crisp") {
+    toneRate *= 1.03;
+    tonePitch = Math.min(1.12, basePitch + 0.02);
+  }
+
+  const isQuestion = clauseText.endsWith("?") || /^(?:could you|would you|did you|are you|please share|please paste|which|what|क्या|कृपया)/i.test(low);
+  const isGreeting = /^(?:hello|hi\b|welcome|i'm raksha mitra|namaste|नमस्ते)/i.test(low);
+  const isWarning = /\b(scam|fraud|danger|do not|never|block immediately|critical|hijack|extortion|सावधान|धोखाधड़ी|खतरनाक)\b/i.test(low);
+  const isReassuring = /\b(relief|safe|don't worry|i'm right here|here to help|completed|चिंता न करें|सुरक्षित)\b/i.test(low);
+
+  let rate = toneRate;
+  let pitch = tonePitch;
+
+  if (isQuestion) {
+    pitch += 0.045;
+    rate *= 0.99;
+  } else if (isWarning) {
+    pitch -= 0.04;
+    rate *= 0.93;
+  } else if (isGreeting) {
+    pitch += 0.03;
+    rate *= 0.96;
+  } else if (isReassuring) {
+    pitch += 0.015;
+    rate *= 0.95;
+  }
+
+  if (total > 2 && idx === total - 1 && !isQuestion) {
+    pitch -= 0.025;
+  }
+
+  return {
+    rate: Math.max(0.75, Math.min(1.32, rate)),
+    pitch: Math.max(0.88, Math.min(1.18, pitch)),
+  };
 }
 
 export function stopSpeaking() {
@@ -291,25 +360,29 @@ export function speakText(text, lang = "en-IN", options = {}) {
   if (!clean) return false;
 
   const prefs = getVoicePrefs();
-  const rate = Number(options.rate || prefs.rate || 0.98);
-  const pitch = Number(options.pitch || prefs.pitch || 1.04);
+  const rate = Number(options.rate || prefs.rate || 0.97);
+  const pitch = Number(options.pitch || prefs.pitch || 1.05);
+  const vocalTone = options.vocalTone || prefs.vocalTone || "warm";
 
   if (cloudTtsSupported && !prefs.voiceName && navigator.onLine) {
     stopSpeaking();
     tryCloudNeuralSpeak(clean, rate).then((played) => {
-      if (!played) speakViaWebSpeech(clean, lang, rate, pitch);
+      if (!played) speakViaWebSpeech(clean, lang, rate, pitch, vocalTone);
     });
     return true;
   }
-  return speakViaWebSpeech(clean, lang, rate, pitch);
+  return speakViaWebSpeech(clean, lang, rate, pitch, vocalTone);
 }
 
-function speakViaWebSpeech(clean, lang, rate, pitch) {
+function speakViaWebSpeech(clean, lang, rate, pitch, vocalTone = "warm") {
   if (!("speechSynthesis" in window)) return false;
   try {
     stopSpeaking();
-    activeQueue = chunkTextForSpeech(clean);
-    if (!activeQueue.length) return false;
+    const segments = splitHumanSpeechSegments(clean);
+    if (!segments.length) return false;
+    activeQueue = segments;
+    const totalCount = segments.length;
+    let spokenIdx = 0;
     activeSpeaking = true;
     notifyState();
 
@@ -320,8 +393,11 @@ function speakViaWebSpeech(clean, lang, rate, pitch) {
         notifyState();
         return;
       }
-      const chunk = activeQueue.shift();
-      const u = new SpeechSynthesisUtterance(chunk);
+      const seg = activeQueue.shift();
+      const prosody = analyzeClauseVocalics(seg.text, rate, pitch, vocalTone, spokenIdx, totalCount);
+      spokenIdx += 1;
+
+      const u = new SpeechSynthesisUtterance(seg.text);
       const voice = pickBestVoice(lang);
       if (voice) {
         u.voice = voice;
@@ -329,13 +405,13 @@ function speakViaWebSpeech(clean, lang, rate, pitch) {
       } else {
         u.lang = lang;
       }
-      u.rate = Math.max(0.75, Math.min(1.4, rate));
-      u.pitch = Math.max(0.85, Math.min(1.2, pitch));
+      u.rate = prosody.rate;
+      u.pitch = prosody.pitch;
       u.volume = 1.0;
 
       u.onend = () => {
         if (activeSpeaking) {
-          setTimeout(speakNext, 130);
+          setTimeout(speakNext, seg.boundaryPause || 220);
         }
       };
       u.onerror = () => {

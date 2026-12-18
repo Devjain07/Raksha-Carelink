@@ -34,6 +34,7 @@
         <button id="btn-font" class="chip-btn" type="button">A+</button>
         <button id="btn-contrast" class="chip-btn" type="button">Contrast</button>
         <button id="btn-read" class="chip-btn" type="button">Read Aloud</button>
+        <button id="btn-tour" class="chip-btn" type="button" title="Interactive Senior Citizen Guided Tour Across All App Screens">Guide Me</button>
         <button id="btn-assistant" class="chip-btn accent" type="button" title="Open Raksha Mitra Virtual Assistant">Ask Raksha AI</button>
         <button id="btn-customize" class="chip-btn" type="button">Patient Setup</button>
       </div>
@@ -280,8 +281,16 @@
           <label for="asst-rate-select">Speed</label>
           <select id="asst-rate-select" class="asst-pill-select" aria-label="Speech Speed">
             <option value="0.88">Slow (0.88x)</option>
-            <option value="0.98" selected>Normal</option>
+            <option value="0.97" selected>Normal</option>
             <option value="1.12">Brisk (1.12x)</option>
+          </select>
+        </div>
+        <div class="asst-vp-row">
+          <label for="asst-tone-select">Vocal Tone</label>
+          <select id="asst-tone-select" class="asst-pill-select" aria-label="Vocal Tone Style">
+            <option value="warm" selected>Warm Female</option>
+            <option value="gentle">Gentle Care</option>
+            <option value="crisp">Crisp &amp; Clear</option>
           </select>
         </div>
         <div class="asst-vp-row">
@@ -362,7 +371,7 @@
           </div>
 
           <div class="asst-quick-grid">
-            <button class="asst-quick-card" data-asst-fill="Check scam: " type="button">
+            <button class="asst-quick-card" data-asst-prompt="I got a suspicious message or link, can you check it?" type="button">
               <svg viewBox="0 0 24 24" width="22" height="22" fill="#173b84"><path d="M12 2L4 5.5v6c0 5 3.4 9.5 8 10.9 4.6-1.4 8-5.9 8-10.9v-6L12 2zm1 13h-2v-2h2v2zm0-4h-2V7h2v4z"/></svg>
               <span>Check a suspicious message</span>
             </button>
@@ -370,9 +379,9 @@
               <svg viewBox="0 0 24 24" width="22" height="22" fill="#173b84"><path d="M19 3H5a2 2 0 0 0-2 2v14h6v-4h6v4h6V5a2 2 0 0 0-2-2zm-8 10H9v-2h2V9h2v2h2v2h-2v2h-2v-2z"/></svg>
               <span>Find a nearby hospital</span>
             </button>
-            <button class="asst-quick-card" data-asst-prompt="What can you do? Show all features" type="button">
-              <svg viewBox="0 0 24 24" width="22" height="22" fill="#173b84"><path d="M20 2H4a2 2 0 0 0-2 2v14l4-4h14a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2zM9 10H7V8h2v2zm4 0h-2V8h2v2zm4 0h-2V8h2v2z"/></svg>
-              <span>Ask me anything</span>
+            <button class="asst-quick-card" data-asst-prompt="Start guided app tour" type="button">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="#173b84"><path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2zm0 4.5a1.25 1.25 0 1 1-1.25 1.25A1.25 1.25 0 0 1 12 6.5zm2 11h-4v-2h1v-4h-1v-2h3v6h1z"/></svg>
+              <span>Senior Guided App Tour</span>
             </button>
           </div>
         </div>

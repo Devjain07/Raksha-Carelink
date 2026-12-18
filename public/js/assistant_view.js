@@ -11,6 +11,8 @@ import {
 } from "./voice.js";
 
 let chatHistory = [];
+let pendingEnquiry = null;
+const DEFAULT_PLACEHOLDER = "Ask Raksha Mitra anything...";
 
 function safeHttpsUrl(url) {
   const s = String(url || "").trim();
@@ -21,6 +23,8 @@ async function executeAssistantActions(actions, ctx) {
   for (const act of actions || []) {
     if (act.type === "navigate" && act.mode) {
       ctx.setMode(act.mode);
+    } else if (act.type === "start_tour" && ctx.startGuidedTour) {
+      ctx.startGuidedTour({ topic: act.topic || "" });
     } else if (act.type === "set_lang" && ctx.setLang) {
       ctx.setLang(act.lang);
     } else if (act.type === "set_font" && ctx.setFontXl) {
@@ -73,6 +77,7 @@ export function initAssistantWidget(getCtx) {
   const webToggleEl = document.getElementById("asst-web-toggle");
   const voiceSelectEl = document.getElementById("asst-voice-select");
   const rateSelectEl = document.getElementById("asst-rate-select");
+  const toneSelectEl = document.getElementById("asst-tone-select");
   const testVoiceBtn = document.getElementById("asst-test-voice");
 
   if (!drawer || !msgBox) return;
@@ -101,7 +106,10 @@ export function initAssistantWidget(getCtx) {
         )
         .join("");
     if (rateSelectEl) {
-      rateSelectEl.value = String(prefs.rate || 0.98);
+      rateSelectEl.value = String(prefs.rate || 0.97);
+    }
+    if (toneSelectEl) {
+      toneSelectEl.value = String(prefs.vocalTone || "warm");
     }
   };
 
@@ -123,14 +131,19 @@ export function initAssistantWidget(getCtx) {
       saveVoicePrefs({ rate: Number(rateSelectEl.value) });
     });
   }
+  if (toneSelectEl) {
+    toneSelectEl.addEventListener("change", () => {
+      saveVoicePrefs({ vocalTone: toneSelectEl.value });
+    });
+  }
   if (testVoiceBtn) {
     testVoiceBtn.addEventListener("click", () => {
       const ctx = getCtx();
       const langCode = ctx.lang === "hi" ? "hi-IN" : "en-IN";
       speakText(
         ctx.lang === "hi"
-          ? "नमस्ते! मैं रक्षा मित्र हूँ, आपकी व्यक्तिगत ए-आई सहायक। आज मैं आपकी किस प्रकार सहायता कर सकती हूँ?"
-          : "Hello! I'm Raksha Mitra, your personal AI assistant. How can I help you today?",
+          ? "नमस्ते! मैं रक्षा मित्र हूँ, आपकी व्यक्तिगत ए-आई सहायक। क्या आप कोई संदिग्ध लिंक जांचना चाहते हैं, या मैं आपका ऐप टूर शुरू करूँ?"
+          : "Hello! I'm Raksha Mitra, your personal companion. Would you like me to check a suspicious link, or start a gentle guided tour of the app?",
         langCode
       );
     });
@@ -175,10 +188,11 @@ export function initAssistantWidget(getCtx) {
 
     msgBox.innerHTML =
       `<div class="asst-chat-chips">
+        <button class="chip-btn" data-chip-cmd="Start guided app tour" type="button">Guided Tour</button>
+        <button class="chip-btn" data-chip-cmd="I got a suspicious message or link, can you check it?" type="button">Check Scam</button>
         <button class="chip-btn" data-chip-cmd="Summarize my full workspace status" type="button">Status</button>
         <button class="chip-btn" data-chip-cmd="Send silent SOS right now" type="button">Silent SOS</button>
         <button class="chip-btn" data-chip-cmd="Verify SHA-256 audit chain" type="button">Verify Audit</button>
-        <button class="chip-btn" data-chip-cmd="What is Digital Arrest?" type="button">Web: Digital Arrest</button>
       </div>` +
       chatHistory
         .map(
@@ -190,6 +204,19 @@ export function initAssistantWidget(getCtx) {
                 m.executed?.length
                   ? `<div class="asst-chips-row">
                       ${m.executed.map((ex) => `<span class="badge badge-ok">✓ ${esc(ex)}</span>`).join("")}
+                    </div>`
+                  : ""
+              }
+              ${
+                m.role === "assistant" && idx === chatHistory.length - 1 && m.suggestions?.length
+                  ? `<div class="asst-sug-row">
+                      ${m.suggestions
+                        .map((s) =>
+                          s.fill
+                            ? `<button class="asst-sug-btn" data-sug-fill="${esc(s.fill)}" type="button">${esc(s.label)}</button>`
+                            : `<button class="asst-sug-btn" data-sug-prompt="${esc(s.prompt)}" type="button">${esc(s.label)}</button>`
+                        )
+                        .join("")}
                     </div>`
                   : ""
               }
@@ -234,6 +261,20 @@ export function initAssistantWidget(getCtx) {
     msgBox.querySelectorAll("[data-chip-cmd]").forEach((btn) => {
       btn.addEventListener("click", () => sendMessage(btn.getAttribute("data-chip-cmd") || ""));
     });
+
+    msgBox.querySelectorAll("[data-sug-prompt]").forEach((btn) => {
+      btn.addEventListener("click", () => sendMessage(btn.getAttribute("data-sug-prompt") || ""));
+    });
+
+    msgBox.querySelectorAll("[data-sug-fill]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const pref = btn.getAttribute("data-sug-fill") || "";
+        if (inputEl) {
+          inputEl.value = pref;
+          inputEl.focus();
+        }
+      });
+    });
   };
 
   const openDrawer = () => {
@@ -255,6 +296,8 @@ export function initAssistantWidget(getCtx) {
   if (homeBtn) {
     homeBtn.addEventListener("click", () => {
       chatHistory = [];
+      pendingEnquiry = null;
+      if (inputEl) inputEl.placeholder = DEFAULT_PLACEHOLDER;
       togglePopover(false);
       renderMessages();
     });
@@ -265,7 +308,7 @@ export function initAssistantWidget(getCtx) {
     if (!msg) return;
     if (!textOverride) inputEl.value = "";
     togglePopover(false);
-    chatHistory.push({ role: "user", text: msg, executed: [], citations: [] });
+    chatHistory.push({ role: "user", text: msg, executed: [], citations: [], suggestions: [] });
     renderMessages();
 
     const ctx = getCtx();
@@ -274,14 +317,25 @@ export function initAssistantWidget(getCtx) {
         method: "POST",
         body: JSON.stringify({
           message: msg,
-          context: { allow_web: Boolean(webToggleEl?.checked ?? true), mode: ctx.mode, lang: ctx.lang },
+          context: {
+            allow_web: Boolean(webToggleEl?.checked ?? true),
+            mode: ctx.mode,
+            lang: ctx.lang,
+            pending_enquiry: pendingEnquiry,
+            history: chatHistory.slice(-6).map((m) => ({ role: m.role, text: m.text })),
+          },
         }),
       });
+      pendingEnquiry = res.pending_enquiry || null;
+      if (inputEl) {
+        inputEl.placeholder = res.input_placeholder || DEFAULT_PLACEHOLDER;
+      }
       chatHistory.push({
         role: "assistant",
         text: res.reply || "Done.",
         executed: res.executed || [],
         citations: res.citations || [],
+        suggestions: res.suggestions || [],
       });
       renderMessages();
 
@@ -291,7 +345,7 @@ export function initAssistantWidget(getCtx) {
       if (res.actions?.length) {
         await executeAssistantActions(res.actions, ctx);
       }
-      if (autoSpeakEl?.checked && res.reply && !(res.actions || []).some((a) => a.type === "read_aloud" || a.type === "stop_reading")) {
+      if (autoSpeakEl?.checked && res.reply && !(res.actions || []).some((a) => a.type === "read_aloud" || a.type === "stop_reading" || a.type === "start_tour")) {
         speakText(res.reply, ctx.lang === "hi" ? "hi-IN" : "en-IN");
       }
     } catch (err) {
@@ -300,6 +354,7 @@ export function initAssistantWidget(getCtx) {
         text: `Unable to process request: ${err.message}`,
         executed: [],
         citations: [],
+        suggestions: [],
       });
       renderMessages();
     }

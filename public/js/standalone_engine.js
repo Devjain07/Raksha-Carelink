@@ -1474,9 +1474,11 @@ export function handleStandaloneRequest(path, method = "GET", bodyObj = null, sp
   if (method === "GET" && pathname === "/api/assistant/capabilities") {
     return {
       name: "Raksha Mitra",
-      modes: ["App Action Executor", "Full Feature Expert", "Offline Knowledge Fallback", "Natural Voice Ready"],
+      cloud_tts: false,
+      modes: ["Interactive Enquiring Scam Investigator", "Senior Citizen Guided App Tour", "App Action Executor", "Offline Knowledge Fallback", "Natural Female Human Vocalics"],
       sample_commands: [
-        "Summarize my full workspace status",
+        "Start guided app tour",
+        "I got a suspicious message or link, can you check it?",
         "Check if this SMS is a scam: Dial *401*9876543210# for KYC",
         "Audit UPI upi://pay?pa=sbi-refund@ybl&am=25000&tn=Verify%201",
         "Send silent SOS right now",
@@ -1488,7 +1490,7 @@ export function handleStandaloneRequest(path, method = "GET", bodyObj = null, sp
   }
 
   if (method === "POST" && pathname === "/api/assistant/chat") {
-    return handleStandaloneAssistant(String(bodyObj?.message || ""), st, spaceId);
+    return handleStandaloneAssistant(String(bodyObj?.message || ""), st, spaceId, bodyObj?.context || {});
   }
 
   if (method === "POST" && pathname === "/api/demo/reset") {
@@ -1510,14 +1512,37 @@ const CLIENT_FEATURE_GUIDE = [
   { mode: "security", title: "OWASP WAF & AES-256 Vault", kw: ["waf", "csrf", "csp", "audit", "chain", "vault", "aes", "owasp", "security"], desc: "OWASP WAF (SQLi/XSS/Traversal/CMD), HMAC-SHA256 CSRF guard, rate limiting, strict CSP/HSTS, tamper-evident SHA-256 audit chain, and PBKDF2 + AES-256-GCM Zero-Knowledge Vault." },
 ];
 
-function handleStandaloneAssistant(rawMsg, st, spaceId) {
+const STANDALONE_ENQUIRY = {};
+
+function hasVerifiableScamMaterialClient(raw) {
+  const txt = String(raw || "").trim();
+  if (/https?:\/\/[^\s]+|www\.[^\s]+/i.test(txt)) return true;
+  if (/\b[a-z0-9][a-z0-9-]{1,}\.(?:com|in|xyz|top|tk|ml|ga|cf|click|info|net|org|co|ly|gd|io|me|app|buzz|loan|work|shop|online|vip|site)(?:\/[^\s]*)?/i.test(txt)) return true;
+  if (/upi:\/\/pay\?[^\s]+|\b[a-z0-9._-]{2,}@[a-z0-9]{2,}\b/i.test(txt)) return true;
+  if (/(\*401\*|\*\*21\*|\*\*61\*|\*\*67\*|##002#|\b[A-Z]{2}-[A-Z0-9]{4,8}-[GSTP]\b)/.test(txt)) return true;
+  if (/(?:\+?\d[\d\-\s]{6,}\d)/.test(txt)) return true;
+  if (/\b[A-Za-z0-9_.\-]+\.(?:apk|exe|bat|scr|vbs|ps1|msi)\b/i.test(txt)) return true;
+  if (/["'][^"']{10,}["']/.test(txt)) return true;
+  if (/:\s*(.{12,})$/.test(txt)) return true;
+  return false;
+}
+
+function handleStandaloneAssistant(rawMsg, st, spaceId, ctx = {}) {
   const raw = rawMsg.trim();
   const low = raw.toLowerCase();
   const actions = [];
   const executed = [];
   let refreshNeeded = false;
-  const out = (reply, data = {}) => ({ reply, actions, executed, citations: [], refresh_needed: refreshNeeded, data });
+  const out = (reply, data = {}, pending_enquiry = null, suggestions = [], input_placeholder = "") => {
+    STANDALONE_ENQUIRY[spaceId] = pending_enquiry;
+    return { reply, actions, executed, citations: [], refresh_needed: refreshNeeded, data, pending_enquiry, suggestions, input_placeholder };
+  };
 
+  if (/\b(start|open|begin|launch|show|take me)\b.*\b(guide|tour|walkthrough|tutorial)\b|\bguide me\b|\bsenior guide\b|\bhow (?:to|do i) (?:use|navigate) (?:this|the) app\b/.test(low)) {
+    actions.push({ type: "start_tour", topic: raw });
+    executed.push("Started Senior Guided App Tour");
+    return out("I have started the interactive Senior Citizen Guided Tour across every screen of the app with gentle voice guidance!");
+  }
   if (/\b(switch|change|set|translate|speak)\b.*\bhindi\b/.test(low)) {
     actions.push({ type: "set_lang", lang: "hi" });
     executed.push("Switched language to Hindi");
@@ -1591,21 +1616,40 @@ function handleStandaloneAssistant(rawMsg, st, spaceId) {
     executed.push(`Armed Dead-Man Timer (${dur}s)`);
     return out(`Armed Dead-Man Safety Timer for ${dur} seconds.`, ck);
   }
-  if (!isQ && (low.includes("upi://") || /\b(audit|check|inspect)\b.*\bupi\b/.test(low))) {
+  if (!isQ && (low.includes("upi://") || (/\b(audit|check|inspect)\b.*\bupi\b/.test(low) && raw.includes("@")))) {
     const m = raw.match(/(upi:\/\/pay\?[^\s]+|\b[a-z0-9._-]{2,}@[a-z0-9]{2,}\b)/i);
     const res = handleStandaloneRequest("/api/scams/inspect-upi", "POST", { upi_input: m ? m[1] : raw, context: raw }, spaceId);
     actions.push({ type: "navigate", mode: "raksha" });
     executed.push(`Audited UPI (${res.verdict} ${res.risk_score}/100)`);
-    return out(`UPI Audit: ${res.verdict.toUpperCase()} (${res.risk_score}/100). ${res.plain_explanation}`, res);
+    return out(
+      `UPI Audit: ${res.verdict.toUpperCase()} (${res.risk_score}/100). ${res.plain_explanation}\n\nDid you enter your UPI PIN or transfer money? Reply Yes or No.`,
+      res,
+      { type: "awaiting_scam_impact", verdict: res.verdict }
+    );
   }
-  if (!isQ && (/\b(check|scan|classify|verify)\b.*\b(scam|sms|message|link|url|whatsapp)\b/.test(low) || /https?:\/\/[^\s]+/i.test(raw))) {
+  if (!isQ && (/https?:\/\/[^\s]+/i.test(raw) || (/\b(check|scan|classify|verify)\b.*\b(scam|sms|message|link|url|whatsapp)\b/.test(low) && hasVerifiableScamMaterialClient(raw)))) {
     const res = handleStandaloneRequest("/api/scams/classify", "POST", { input_type: "Assistant Scan", content: raw }, spaceId);
     refreshNeeded = true;
     actions.push({ type: "navigate", mode: "raksha" });
     executed.push(`Scanned -> ${res.case_id} (${res.verdict})`);
-    return out(`Case ${res.case_id}: ${res.verdict.toUpperCase()} (${res.risk_score}/100). ${res.plain_explanation}`, res);
+    return out(
+      `Case ${res.case_id}: ${res.verdict.toUpperCase()} (${res.risk_score}/100). ${res.plain_explanation}\n\nHave you clicked any link, installed a file, or shared OTP/PIN yet? Reply Yes or No.`,
+      res,
+      { type: "awaiting_scam_impact", case_id: res.case_id, verdict: res.verdict },
+      [
+        { label: "No, didn't click or pay", prompt: "No, I did not click or share OTP" },
+        { label: "Yes, clicked / paid!", prompt: "Yes, I clicked or paid money" },
+      ]
+    );
   }
   if (!isQ && /\b(log|record|save)\b.*\b(vitals|bp|blood pressure|spo2|sugar)\b/.test(low)) {
+    if (!/\d{2,3}/.test(raw)) {
+      return out(
+        "Please share your Blood Pressure (like 130/82), SpO2 %, and blood sugar (like 120) so I can log your vitals accurately.",
+        {},
+        { type: "awaiting_vitals_numbers" }
+      );
+    }
     const bp = raw.match(/\b(\d{2,3})\s*\/\s*(\d{2,3})\b/);
     const res = handleStandaloneRequest("/api/recovery/vitals", "POST", { systolic: bp ? Number(bp[1]) : 128, diastolic: bp ? Number(bp[2]) : 82, spo2: 97, sugar: 120 }, spaceId);
     refreshNeeded = true;
@@ -1621,16 +1665,59 @@ function handleStandaloneAssistant(rawMsg, st, spaceId) {
       return out(`Opened ${f.title}. ${f.desc}`);
     }
   }
+
+  const pending = ctx.pending_enquiry || STANDALONE_ENQUIRY[spaceId] || null;
+  if (pending?.type === "awaiting_scam_material" && !isQ) {
+    const res = handleStandaloneRequest("/api/scams/classify", "POST", { input_type: "Assistant Scan", content: raw }, spaceId);
+    refreshNeeded = true;
+    actions.push({ type: "navigate", mode: "raksha" });
+    executed.push(`Scanned -> ${res.case_id} (${res.verdict})`);
+    return out(
+      `Case ${res.case_id}: ${res.verdict.toUpperCase()} (${res.risk_score}/100). ${res.plain_explanation}\n\nDid you click the link, install anything, or share an OTP/UPI PIN? Reply Yes or No.`,
+      res,
+      { type: "awaiting_scam_impact", case_id: res.case_id }
+    );
+  }
+  if (pending?.type === "awaiting_scam_impact" && /\b(yes|no|clicked|paid|otp|pin|nothing|didn't)\b/.test(low)) {
+    const isNo = /^\s*no\b|didn'?t|nothing|not yet/.test(low) && !/yes|paid|debited|clicked|otp/.test(low);
+    return out(
+      isNo
+        ? "That is a big relief — since nothing was clicked or shared, your account stays safe. Just delete the message and block the sender."
+        : "Take immediate action right now: call 1930 Cyber Fraud Helpline, freeze your bank card/UPI app, dial ##002# if call forwarding was activated, and report at cybercrime.gov.in."
+    );
+  }
+  if (pending?.type === "awaiting_vitals_numbers" && /\d{2,3}\s*\/\s*\d{2,3}/.test(raw)) {
+    const bp = raw.match(/\b(\d{2,3})\s*\/\s*(\d{2,3})\b/);
+    const res = handleStandaloneRequest("/api/recovery/vitals", "POST", { systolic: Number(bp[1]), diastolic: Number(bp[2]), spo2: 97, sugar: 120 }, spaceId);
+    refreshNeeded = true;
+    actions.push({ type: "navigate", mode: "recovery" });
+    executed.push(`Logged vitals (${res.escalation_zone})`);
+    return out(`Saved your vitals (Zone: ${res.escalation_zone}).`, res);
+  }
+
+  if (/\b(scam|fraud|phish|suspicious|fake|unknown call|lottery|kyc)\b/.test(low) && !hasVerifiableScamMaterialClient(raw)) {
+    return out(
+      "I am happy to check that right away! Please paste whichever you received:\n1. The suspicious link / URL (without tapping it)\n2. The full SMS or WhatsApp message\n3. The caller number, UPI ID, or .apk file name.\nAlso tell me if they asked for an OTP or UPI PIN!",
+      {},
+      { type: "awaiting_scam_material" },
+      [
+        { label: "Paste Link (https://...)", fill: "Check link: " },
+        { label: "Paste SMS / WhatsApp", fill: "Check message: " },
+      ],
+      "Paste the suspicious link, SMS, or number here..."
+    );
+  }
+
   if (/\b(status|summary|overview|brief me)\b/.test(low)) {
     const activeSos = (st.sos_events || []).filter((s) => s.active).length;
     return out(`Workspace ${spaceId} (${st.profile.full_name}, Blood ${st.profile.blood_group}): ${activeSos} active SOS, ${st.scam_scans.length} scam scans, ${st.referrals.length} referrals, ${st.threat_blocklist?.length || 0} blocked threats.`);
   }
   if (/\b(what can you do|all features|help|capabilities|features)\b/.test(low)) {
-    return out(`Raksha Mitra offline assistant supports all app actions and features:\n\n${CLIENT_FEATURE_GUIDE.map((f) => `• ${f.title}: ${f.desc}`).join("\n")}`);
+    return out(`Raksha Mitra offline assistant supports Senior Guided Tours, suspicious scam link/SMS investigations, and all app actions:\n\n${CLIENT_FEATURE_GUIDE.map((f) => `• ${f.title}: ${f.desc}`).join("\n")}`);
   }
   const matched = CLIENT_FEATURE_GUIDE.filter((f) => f.kw.some((k) => low.includes(k)));
   if (matched.length) {
     return out(matched.map((m) => `[${m.title}] ${m.desc}`).join("\n\n"));
   }
-  return out("I am Raksha Mitra (Offline Mode). Ask me to check a scam, audit a UPI link, send silent SOS, arm a safety timer, log vitals, switch to Hindi, read aloud, or explain any feature.");
+  return out("I am Raksha Mitra (Offline Mode). Ask me to start the Senior Guided Tour, check a scam link or message, audit a UPI QR, send silent SOS, log vitals, switch to Hindi, or read aloud.");
 }
