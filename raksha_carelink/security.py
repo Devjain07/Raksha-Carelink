@@ -442,6 +442,7 @@ def build_security_headers() -> dict[str, str]:
             "script-src 'self'; "
             "style-src 'self' 'unsafe-inline'; "
             "img-src 'self' data:; "
+            "media-src 'self' blob:; "
             "connect-src 'self'; "
             "object-src 'none'; "
             "frame-ancestors 'none'; "

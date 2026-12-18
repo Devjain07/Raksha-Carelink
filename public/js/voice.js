@@ -8,7 +8,13 @@ const VOICE_PREF_KEY = "raksha_voice_prefs_v1";
 let activeQueue = [];
 let activeSpeaking = false;
 let currentUtterance = null;
+let activeAudioEl = null;
+let cloudTtsSupported = false;
 const listeners = new Set();
+
+export function setCloudTtsAvailable(available) {
+  cloudTtsSupported = Boolean(available);
+}
 
 function notifyState() {
   for (const cb of listeners) {
@@ -32,14 +38,14 @@ export function isSpeaking() {
 export function getVoicePrefs() {
   try {
     return {
-      rate: 0.96,
-      pitch: 1.06,
+      rate: 0.98,
+      pitch: 1.04,
       genderPref: "female",
       voiceName: "",
       ...JSON.parse(localStorage.getItem(VOICE_PREF_KEY) || "{}"),
     };
   } catch {
-    return { rate: 0.96, pitch: 1.06, genderPref: "female", voiceName: "" };
+    return { rate: 0.98, pitch: 1.04, genderPref: "female", voiceName: "" };
   }
 }
 
@@ -76,7 +82,8 @@ function scoreVoice(voice, targetLang) {
   if (name.includes("google")) score += 90;
   if (!voice.localService) score += 25;
 
-  // Strongly prioritize clear natural female voices for warm accessibility
+  // Strongly prioritize studio conversational female voices matching Antigravity assistant cadence
+  const studioAntigravityVoices = ["ava", "aria", "jenny", "neerja", "swara", "sonia", "samantha"];
   const femaleNaturalNames = [
     "neerja", "swara", "heera", "veena", "lekha", "kalpana", "aditi", "kajal", "raveena",
     "aria", "jenny", "sonia", "libby", "ava", "emma", "michelle", "clara", "natasha",
@@ -86,6 +93,7 @@ function scoreVoice(voice, targetLang) {
     "prabhat", "madhur", "hemant", "rishi", "david", "mark", "guy", "george",
     "daniel", "ryan", "christopher", "eric", "steffan", "liam", "male",
   ];
+  if (studioAntigravityVoices.some((p) => name.includes(p))) score += 45;
   if (femaleNaturalNames.some((p) => name.includes(p))) score += 110;
   if (maleNames.some((m) => name.includes(m))) score -= 95;
   if (baseWant === "hi" && name.includes("google")) score += 50; // Google हिन्दी default is female
@@ -131,6 +139,7 @@ export function listVoicesForLang(lang = "en-IN") {
 export function humanizeSpeechText(rawText, lang = "en-IN") {
   let txt = String(rawText || "")
     .replace(/[`*_#]/g, " ")
+    .replace(/^\s*[-•]\s+/gm, "")
     .replace(/https?:\/\/[^\s]+/gi, (u) => {
       try {
         const host = new URL(u).hostname.replace(/^www\./, "");
@@ -140,6 +149,7 @@ export function humanizeSpeechText(rawText, lang = "en-IN") {
       }
     })
     .replace(/\b(\d{2,3})\/(\d{2,3})\b/g, "$1 over $2")
+    .replace(/:\s+/g, ", ")
     .replace(/\s*→\s*/g, " to ")
     .replace(/\s*•\s*/g, ". ")
     .replace(/\s*\|\s*/g, ". ");
@@ -157,6 +167,7 @@ export function humanizeSpeechText(rawText, lang = "en-IN") {
       [/\bFHIR\b/gi, "Fire medical standard"],
       [/\bWAF\b/g, "web firewall"],
       [/\bCSRF\b/g, "cross-site request protection"],
+      [/\bIDOR\b/g, "cross-profile access protection"],
       [/\bPHC\b/g, "primary health center"],
       [/\bER\b/g, "emergency room"],
       [/\bICU\b/g, "I-C-U"],
@@ -165,6 +176,9 @@ export function humanizeSpeechText(rawText, lang = "en-IN") {
       [/\bUTR\b/gi, "U-T-R reference"],
       [/\bACK\b/g, "acknowledgement"],
       [/\bNACK\b/g, "redirect notice"],
+      [/\b1930\b/g, "19 30"],
+      [/\b112\b/g, "1 1 2"],
+      [/\b108\b/g, "1 0 8"],
       [/\.apk\b/gi, " dot A-P-K file"],
     ];
     for (const [pat, rep] of replacements) {
@@ -214,6 +228,15 @@ export function stopSpeaking() {
   activeQueue = [];
   currentUtterance = null;
   activeSpeaking = false;
+  if (activeAudioEl) {
+    try {
+      activeAudioEl.pause();
+      activeAudioEl.src = "";
+    } catch {
+      // Ignore audio cleanup error
+    }
+    activeAudioEl = null;
+  }
   if (typeof window !== "undefined" && "speechSynthesis" in window) {
     try {
       window.speechSynthesis.cancel();
@@ -224,21 +247,71 @@ export function stopSpeaking() {
   notifyState();
 }
 
+async function tryCloudNeuralSpeak(cleanText, speed) {
+  if (!cloudTtsSupported || typeof fetch !== "function" || typeof Audio === "undefined") return false;
+  try {
+    const csrfResp = await fetch("/api/security/csrf", { credentials: "same-origin" });
+    if (!csrfResp.ok) return false;
+    const { csrf_token } = await csrfResp.json();
+    const resp = await fetch("/api/assistant/tts", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf_token || "" },
+      body: JSON.stringify({ text: cleanText, speed }),
+    });
+    if (!resp.ok) return false;
+    const blob = await resp.blob();
+    const url = URL.createObjectURL(blob);
+    const audio = new Audio(url);
+    activeAudioEl = audio;
+    activeSpeaking = true;
+    notifyState();
+    audio.onended = () => {
+      URL.revokeObjectURL(url);
+      if (activeAudioEl === audio) activeAudioEl = null;
+      activeSpeaking = false;
+      notifyState();
+    };
+    audio.onerror = () => {
+      URL.revokeObjectURL(url);
+      if (activeAudioEl === audio) activeAudioEl = null;
+      activeSpeaking = false;
+      notifyState();
+    };
+    await audio.play();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function speakText(text, lang = "en-IN", options = {}) {
-  if (typeof window === "undefined" || !("speechSynthesis" in window) || !text) return false;
+  if (typeof window === "undefined" || !text) return false;
   const clean = humanizeSpeechText(text, lang);
   if (!clean) return false;
 
+  const prefs = getVoicePrefs();
+  const rate = Number(options.rate || prefs.rate || 0.98);
+  const pitch = Number(options.pitch || prefs.pitch || 1.04);
+
+  if (cloudTtsSupported && !prefs.voiceName && navigator.onLine) {
+    stopSpeaking();
+    tryCloudNeuralSpeak(clean, rate).then((played) => {
+      if (!played) speakViaWebSpeech(clean, lang, rate, pitch);
+    });
+    return true;
+  }
+  return speakViaWebSpeech(clean, lang, rate, pitch);
+}
+
+function speakViaWebSpeech(clean, lang, rate, pitch) {
+  if (!("speechSynthesis" in window)) return false;
   try {
-    window.speechSynthesis.cancel();
+    stopSpeaking();
     activeQueue = chunkTextForSpeech(clean);
     if (!activeQueue.length) return false;
     activeSpeaking = true;
     notifyState();
-
-    const prefs = getVoicePrefs();
-    const rate = Number(options.rate || prefs.rate || 0.96);
-    const pitch = Number(options.pitch || prefs.pitch || 1.06);
 
     const speakNext = () => {
       if (!activeSpeaking || !activeQueue.length) {
@@ -262,7 +335,7 @@ export function speakText(text, lang = "en-IN", options = {}) {
 
       u.onend = () => {
         if (activeSpeaking) {
-          setTimeout(speakNext, 90);
+          setTimeout(speakNext, 130);
         }
       };
       u.onerror = () => {

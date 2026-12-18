@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from .assistant import get_assistant_capabilities, handle_assistant_chat
+from .assistant import get_assistant_capabilities, handle_assistant_chat, synthesize_neural_speech
 from .auth import AuthRegistry
 from .db import Database, get_database_for_space, sanitize_space_id
 from .engines import (
@@ -943,6 +943,29 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
                 return
             out = handle_assistant_chat(db, msg, context=body.get("context") or {}, client_ip=ip)
             self._send_json(HTTPStatus.OK, out)
+            return
+
+        if path == "/api/assistant/tts":
+            txt = str(body.get("text", "")).strip()
+            if not txt:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "text is required"})
+                return
+            try:
+                spd = float(body.get("speed", 1.0))
+            except (TypeError, ValueError):
+                spd = 1.0
+            res_tts = synthesize_neural_speech(txt, speed=spd)
+            if not res_tts:
+                self._send_json(HTTPStatus.NOT_IMPLEMENTED, {"error": "Cloud neural TTS not configured; using client natural female voice."})
+                return
+            audio_bytes, mime = res_tts
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(audio_bytes)))
+            self.send_header("Cache-Control", "no-store")
+            self._apply_common_headers()
+            self.end_headers()
+            self.wfile.write(audio_bytes)
             return
 
         if path == "/api/referrals":

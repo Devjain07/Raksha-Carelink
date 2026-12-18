@@ -712,7 +712,12 @@ class RakshaCareLinkSecurityAndApiTests(unittest.TestCase):
         self.assertEqual(status, 200)
         caps = json.loads(cap_raw.decode("utf-8"))
         self.assertEqual(caps["name"], "Raksha Mitra")
+        self.assertIn("cloud_tts", caps)
         self.assertGreaterEqual(len(caps["features_covered"]), 7)
+
+        # Neural TTS returns 501 gracefully when no OPENAI_API_KEY is configured
+        status, _, _ = self._req("/api/assistant/tts", method="POST", payload={"text": "Hello from Raksha Mitra"})
+        self.assertEqual(status, 501)
 
         status, feat_raw, _ = self._req(
             "/api/assistant/chat",
@@ -823,6 +828,34 @@ class RakshaCareLinkSecurityAndApiTests(unittest.TestCase):
             web_res = json.loads(web_raw.decode("utf-8"))
             self.assertIn("antiplatelet medication", web_res["reply"])
             self.assertTrue(any(c["url"] == "https://en.wikipedia.org/wiki/Clopidogrel" for c in web_res["citations"]))
+
+            class FakeAudioResp:
+                def read(self) -> bytes:
+                    return b"ID3_FAKE_MP3"
+
+                def __enter__(self) -> "FakeAudioResp":
+                    return self
+
+                def __exit__(self, *args: object) -> None:
+                    return None
+
+            old_oai = os.environ.get("OPENAI_API_KEY")
+            os.environ["OPENAI_API_KEY"] = "test-key"
+            try:
+                with patch("raksha_carelink.assistant.urllib.request.urlopen", return_value=FakeAudioResp()):
+                    st_tts, raw_tts, hdr_tts = self._req(
+                        "/api/assistant/tts",
+                        method="POST",
+                        payload={"text": "Hello from Raksha Mitra", "speed": 1.0},
+                    )
+                    self.assertEqual(st_tts, 200)
+                    self.assertEqual(hdr_tts.get("Content-Type"), "audio/mpeg")
+                    self.assertEqual(raw_tts, b"ID3_FAKE_MP3")
+            finally:
+                if old_oai is None:
+                    os.environ.pop("OPENAI_API_KEY", None)
+                else:
+                    os.environ["OPENAI_API_KEY"] = old_oai
 
     def test_multi_user_profile_isolation_and_enhanced_firewall(self) -> None:
         # 1. Helper for a second isolated user session

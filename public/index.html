@@ -229,52 +229,169 @@
 
   <!-- Floating Virtual Assistant Trigger -->
   <button id="btn-assistant-fab" class="assistant-fab no-print" type="button" aria-label="Open Raksha Mitra Virtual Assistant">
-    Ask Raksha Mitra AI
+    Ask Raksha Mitra
   </button>
 
-  <!-- Raksha Mitra Virtual Assistant Drawer -->
+  <!-- Raksha Mitra Virtual Assistant Drawer (Matched to Navy/White Shield Theme) -->
   <div id="assistant-drawer" class="modal-backdrop hidden no-print" role="dialog" aria-modal="true" aria-labelledby="asst-title">
-    <div class="assistant-card">
-      <div class="assistant-header">
-        <div>
-          <span class="badge badge-info">APP ACTIONS • LIVE WEB KNOWLEDGE • NATURAL VOICE</span>
-          <h2 id="asst-title" style="margin:0.25rem 0 0;font-size:1.25rem;">Raksha Mitra — Smart Virtual Assistant</h2>
+    <div class="assistant-card asst-shell">
+      <div class="asst-top-bar">
+        <div class="asst-brand">
+          <div class="asst-header-logo" aria-hidden="true">
+            <svg viewBox="0 0 40 44" width="34" height="36" fill="none">
+              <path d="M20 2 L36 8 V20 C36 30.5 29 38.2 20 42 C11 38.2 4 30.5 4 20 V8 Z" stroke="#ffffff" stroke-width="2.6" fill="rgba(255,255,255,0.12)"/>
+              <circle cx="20" cy="15.5" r="3.2" fill="#ffffff"/>
+              <path d="M14.5 27 C14.5 23.2 16.9 21 20 21 C23.1 21 25.5 23.2 25.5 27 Z" fill="#ffffff"/>
+              <circle cx="12.5" cy="18" r="2.2" fill="#ffffff" opacity="0.9"/>
+              <path d="M9 27 C9 24.4 10.6 22.8 12.8 22.8 C13.5 22.8 14 23 14.5 23.3" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/>
+              <circle cx="27.5" cy="18" r="2.2" fill="#ffffff" opacity="0.9"/>
+              <path d="M31 27 C31 24.4 29.4 22.8 27.2 22.8 C26.5 22.8 26 23 25.5 23.3" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/>
+            </svg>
+          </div>
+          <div>
+            <h2 id="asst-title" class="asst-brand-title">Raksha Mitra</h2>
+            <div class="asst-brand-sub">Your AI-powered personal assistant</div>
+          </div>
         </div>
-        <button id="btn-close-assistant" class="btn btn-outline" type="button">Close</button>
+        <div class="asst-top-actions">
+          <button id="asst-home-btn" class="asst-icon-btn hidden" type="button" title="Back to Welcome Screen" aria-label="Back to Welcome Screen">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5L12 3l9 7.5"/><path d="M5 9.5V20h14V9.5"/></svg>
+          </button>
+          <button id="asst-settings-toggle" class="asst-icon-btn" type="button" title="Voice Settings" aria-label="Toggle Voice Settings" aria-expanded="false">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor"><path d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.484.484 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2z"/></svg>
+          </button>
+          <button id="btn-close-assistant" class="asst-icon-btn" type="button" title="Close Raksha Mitra" aria-label="Close Raksha Mitra">
+            <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
       </div>
 
-      <div class="assistant-voice-bar">
-        <label class="form-inline" style="font-size:0.82rem;font-weight:700;cursor:pointer;">
-          <input id="asst-auto-speak" type="checkbox" checked /> Speak Replies
-        </label>
-        <label class="form-inline" style="font-size:0.82rem;font-weight:700;cursor:pointer;">
-          <input id="asst-web-toggle" type="checkbox" checked /> Internet Knowledge
-        </label>
-        <select id="asst-voice-select" class="select" style="width:auto;min-width:160px;padding:0.35rem 0.6rem;font-size:0.8rem;" aria-label="Select Natural Read Aloud Voice"></select>
-        <select id="asst-rate-select" class="select" style="width:auto;padding:0.35rem 0.55rem;font-size:0.8rem;" aria-label="Speech Speed">
-          <option value="0.88">0.88x Slow/Clear</option>
-          <option value="0.96" selected>0.96x Natural Female</option>
-          <option value="1.12">1.12x Brisk</option>
-        </select>
-        <button id="asst-test-voice" class="chip-btn" type="button">Test Voice</button>
+      <!-- Floating Voice Settings Popover (shown on Gear click) -->
+      <div id="asst-voice-popover" class="asst-voice-popover hidden" role="region" aria-label="Voice Settings">
+        <div class="asst-vp-title">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 7.97v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/></svg>
+          <span>Voice Settings</span>
+        </div>
+        <div class="asst-vp-row">
+          <label for="asst-voice-select">Voice</label>
+          <select id="asst-voice-select" class="asst-pill-select" aria-label="Select Voice"></select>
+        </div>
+        <div class="asst-vp-row">
+          <label for="asst-rate-select">Speed</label>
+          <select id="asst-rate-select" class="asst-pill-select" aria-label="Speech Speed">
+            <option value="0.88">Slow (0.88x)</option>
+            <option value="0.98" selected>Normal</option>
+            <option value="1.12">Brisk (1.12x)</option>
+          </select>
+        </div>
+        <div class="asst-vp-row">
+          <span class="asst-vp-lbl">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 7.97v8.05c1.48-.73 2.5-2.25 2.5-4.02z"/></svg>
+            Speak Replies
+          </span>
+          <label class="asst-toggle">
+            <input id="asst-auto-speak" type="checkbox" checked />
+            <span class="asst-toggle-slider"></span>
+          </label>
+        </div>
+        <div class="asst-vp-row">
+          <span class="asst-vp-lbl">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
+            Web Knowledge
+          </span>
+          <label class="asst-toggle">
+            <input id="asst-web-toggle" type="checkbox" checked />
+            <span class="asst-toggle-slider"></span>
+          </label>
+        </div>
+        <button id="asst-test-voice" class="asst-test-btn" type="button">
+          <span>▶</span> Test Voice
+        </button>
       </div>
 
-      <div class="assistant-quick-row">
-        <button class="chip-btn" data-asst-prompt="Summarize my full workspace status" type="button">Summarize Status</button>
-        <button class="chip-btn" data-asst-prompt="What can you do? Show all features" type="button">All Features</button>
-        <button class="chip-btn" data-asst-prompt="Check scam: Dial *401*9876543210# immediately for KYC" type="button">Scan *401* Scam</button>
-        <button class="chip-btn" data-asst-prompt="Find best hospital for Cardiology blood B+" type="button">Best Hospital</button>
-        <button class="chip-btn" data-asst-prompt="Verify SHA-256 audit chain" type="button">Verify Audit</button>
-        <button class="chip-btn" data-asst-prompt="What is Digital Arrest?" type="button">Web: Digital Arrest</button>
-        <button class="chip-btn" data-asst-prompt="What is Clopidogrel?" type="button">Web: Clopidogrel</button>
+      <div class="asst-body">
+        <!-- Welcome Screen matching mockup -->
+        <div id="asst-welcome-screen" class="asst-welcome">
+          <div id="asst-hero-emblem" class="asst-hero-emblem" aria-hidden="true">
+            <svg viewBox="0 0 180 130" width="156" height="112">
+              <defs>
+                <radialGradient id="asstGlow" cx="50%" cy="50%" r="50%">
+                  <stop offset="0%" stop-color="#dbeafe" stop-opacity="0.9"/>
+                  <stop offset="100%" stop-color="#eff6ff" stop-opacity="0"/>
+                </radialGradient>
+                <linearGradient id="asstShieldGrad" x1="0" y1="0" x2="1" y2="1">
+                  <stop offset="0%" stop-color="#2563eb"/>
+                  <stop offset="50%" stop-color="#1d4ed8"/>
+                  <stop offset="100%" stop-color="#172554"/>
+                </linearGradient>
+              </defs>
+              <circle cx="90" cy="65" r="56" fill="url(#asstGlow)"/>
+              <circle cx="90" cy="65" r="46" fill="#e0ebff" opacity="0.72"/>
+              <ellipse cx="90" cy="65" rx="72" ry="30" transform="rotate(-12 90 65)" fill="none" stroke="#c7d9fa" stroke-width="2"/>
+              <path d="M90 22 L123 34 V61 C123 82.5 108.5 99 90 107 C71.5 99 57 82.5 57 61 V34 Z" fill="url(#asstShieldGrad)" stroke="#ffffff" stroke-width="2.5"/>
+              <circle cx="90" cy="52" r="6.8" fill="#ffffff"/>
+              <path d="M79 78 C79 69.5 83.8 64.5 90 64.5 C96.2 64.5 101 69.5 101 78 Z" fill="#ffffff"/>
+              <circle cx="74" cy="57.5" r="4.6" fill="#ffffff" opacity="0.92"/>
+              <path d="M67 77 C67 71.2 70.2 67.5 74.8 67.5 C76.6 67.5 78.2 68 79.4 69" stroke="#ffffff" stroke-width="4" stroke-linecap="round" fill="none"/>
+              <circle cx="106" cy="57.5" r="4.6" fill="#ffffff" opacity="0.92"/>
+              <path d="M113 77 C113 71.2 109.8 67.5 105.2 67.5 C103.4 67.5 101.8 68 100.6 69" stroke="#ffffff" stroke-width="4" stroke-linecap="round" fill="none"/>
+            </svg>
+          </div>
+
+          <h3 class="asst-hello">Hello! I'm Raksha Mitra.</h3>
+          <p class="asst-hello-sub">Your personal AI assistant.<br/>How can I help you today?</p>
+
+          <div class="asst-help-card">
+            <div class="asst-help-title">Things I can help with:</div>
+            <div class="asst-help-item">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="#173b84"><path d="M12 2L4 5.5v6c0 5 3.4 9.5 8 10.9 4.6-1.4 8-5.9 8-10.9v-6L12 2zm1 13h-2v-2h2v2zm0-4h-2V7h2v4z"/></svg>
+              <span>Detect scams and suspicious links</span>
+            </div>
+            <div class="asst-help-item">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="#173b84"><path d="M19 3H5a2 2 0 0 0-2 2v14h6v-4h6v4h6V5a2 2 0 0 0-2-2zm-8 10H9v-2h2V9h2v2h2v2h-2v2h-2v-2z"/></svg>
+              <span>Find hospitals and healthcare information</span>
+            </div>
+            <div class="asst-help-item">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#173b84" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
+              <span>Search the internet and answer questions</span>
+            </div>
+            <div class="asst-help-item">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="#173b84"><path d="M13 2L4 14h6l-1 8 9-12h-6l1-8z"/></svg>
+              <span>Perform useful actions for you</span>
+            </div>
+          </div>
+
+          <div class="asst-quick-grid">
+            <button class="asst-quick-card" data-asst-fill="Check scam: " type="button">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="#173b84"><path d="M12 2L4 5.5v6c0 5 3.4 9.5 8 10.9 4.6-1.4 8-5.9 8-10.9v-6L12 2zm1 13h-2v-2h2v2zm0-4h-2V7h2v4z"/></svg>
+              <span>Check a suspicious message</span>
+            </button>
+            <button class="asst-quick-card" data-asst-prompt="Find best hospital for Cardiology" type="button">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="#173b84"><path d="M19 3H5a2 2 0 0 0-2 2v14h6v-4h6v4h6V5a2 2 0 0 0-2-2zm-8 10H9v-2h2V9h2v2h2v2h-2v2h-2v-2z"/></svg>
+              <span>Find a nearby hospital</span>
+            </button>
+            <button class="asst-quick-card" data-asst-prompt="What can you do? Show all features" type="button">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="#173b84"><path d="M20 2H4a2 2 0 0 0-2 2v14l4-4h14a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2zM9 10H7V8h2v2zm4 0h-2V8h2v2zm4 0h-2V8h2v2z"/></svg>
+              <span>Ask me anything</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Active Conversation Stream -->
+        <div id="asst-messages" class="assistant-messages hidden"></div>
       </div>
 
-      <div id="asst-messages" class="assistant-messages"></div>
-
-      <div class="assistant-input-row">
-        <button id="asst-mic" class="btn btn-outline" type="button" title="Speak Command or Question">Mic</button>
-        <input id="asst-input" class="input" style="flex:1;" placeholder="Ask anything or give a command (e.g. 'Send silent SOS', 'Log vitals 130/82', 'What is ABHA?')..." />
-        <button id="asst-send" class="btn btn-primary" type="button">Send</button>
+      <!-- Bottom Pill Input Composer -->
+      <div class="asst-composer-wrap">
+        <div class="asst-composer-pill">
+          <button id="asst-mic" class="asst-mic-btn" type="button" title="Speak Command or Question" aria-label="Voice Input">
+            <svg viewBox="0 0 24 24" width="21" height="21" fill="currentColor"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2z"/></svg>
+          </button>
+          <input id="asst-input" class="asst-pill-input" placeholder="Ask Raksha Mitra anything..." />
+          <button id="asst-send" class="asst-send-circle" type="button" title="Send" aria-label="Send Message">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg>
+          </button>
+        </div>
       </div>
     </div>
   </div>

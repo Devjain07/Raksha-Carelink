@@ -2,23 +2,15 @@ import { apiRequest, esc, setCurrentSpaceId } from "./api.js";
 import {
   getVoicePrefs,
   listVoicesForLang,
+  onSpeechStateChange,
   saveVoicePrefs,
+  setCloudTtsAvailable,
   speakText,
   startVoiceInput,
   stopSpeaking,
 } from "./voice.js";
 
-const INITIAL_WELCOME =
-  "Namaste! I am Raksha Mitra, your RakshaCareLink AI Assistant. I know every feature in this app, can fetch live health and cyber-safety knowledge from the internet, and can run actions for you directly—like scanning scams/UPI links, sending Silent SOS, arming safety timers, finding hospitals, logging vitals, switching to Hindi, or reading any screen aloud.";
-
-let chatHistory = [
-  {
-    role: "assistant",
-    text: INITIAL_WELCOME,
-    executed: [],
-    citations: [],
-  },
-];
+let chatHistory = [];
 
 function safeHttpsUrl(url) {
   const s = String(url || "").trim();
@@ -68,6 +60,11 @@ export function initAssistantWidget(getCtx) {
   const fab = document.getElementById("btn-assistant-fab");
   const headerBtn = document.getElementById("btn-assistant");
   const closeBtn = document.getElementById("btn-close-assistant");
+  const homeBtn = document.getElementById("asst-home-btn");
+  const settingsBtn = document.getElementById("asst-settings-toggle");
+  const popover = document.getElementById("asst-voice-popover");
+  const welcomeEl = document.getElementById("asst-welcome-screen");
+  const heroEmblem = document.getElementById("asst-hero-emblem");
   const msgBox = document.getElementById("asst-messages");
   const inputEl = document.getElementById("asst-input");
   const sendBtn = document.getElementById("asst-send");
@@ -80,6 +77,14 @@ export function initAssistantWidget(getCtx) {
 
   if (!drawer || !msgBox) return;
 
+  apiRequest("/api/assistant/capabilities")
+    .then((caps) => {
+      if (caps && typeof caps.cloud_tts === "boolean") {
+        setCloudTtsAvailable(caps.cloud_tts);
+      }
+    })
+    .catch(() => {});
+
   const populateVoices = () => {
     if (!voiceSelectEl) return;
     const ctx = getCtx();
@@ -87,7 +92,7 @@ export function initAssistantWidget(getCtx) {
     const voices = listVoicesForLang(langCode);
     const prefs = getVoicePrefs();
     voiceSelectEl.innerHTML =
-      `<option value="">Auto Best Natural Female Voice</option>` +
+      `<option value="">Natural Female</option>` +
       voices
         .slice(0, 14)
         .map(
@@ -96,13 +101,17 @@ export function initAssistantWidget(getCtx) {
         )
         .join("");
     if (rateSelectEl) {
-      rateSelectEl.value = String(prefs.rate || 0.96);
+      rateSelectEl.value = String(prefs.rate || 0.98);
     }
   };
 
   if ("speechSynthesis" in window && "onvoiceschanged" in window.speechSynthesis) {
     window.speechSynthesis.addEventListener("voiceschanged", populateVoices);
   }
+
+  onSpeechStateChange((speaking) => {
+    if (heroEmblem) heroEmblem.classList.toggle("speaking", speaking);
+  });
 
   if (voiceSelectEl) {
     voiceSelectEl.addEventListener("change", () => {
@@ -120,53 +129,97 @@ export function initAssistantWidget(getCtx) {
       const langCode = ctx.lang === "hi" ? "hi-IN" : "en-IN";
       speakText(
         ctx.lang === "hi"
-          ? "नमस्ते, मैं रक्षा मित्र हूँ। आपकी आवाज़ स्पष्ट और प्राकृतिक रूप से सेट है।"
-          : "Hello! I am Raksha Mitra. Your natural Read Aloud voice is clear and ready.",
+          ? "नमस्ते! मैं रक्षा मित्र हूँ, आपकी व्यक्तिगत ए-आई सहायक। आज मैं आपकी किस प्रकार सहायता कर सकती हूँ?"
+          : "Hello! I'm Raksha Mitra, your personal AI assistant. How can I help you today?",
         langCode
       );
     });
   }
 
+  const togglePopover = (force) => {
+    if (!popover || !settingsBtn) return;
+    const shouldShow = force !== undefined ? force : popover.classList.contains("hidden");
+    popover.classList.toggle("hidden", !shouldShow);
+    settingsBtn.setAttribute("aria-expanded", shouldShow ? "true" : "false");
+  };
+
+  if (settingsBtn) {
+    settingsBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      populateVoices();
+      togglePopover();
+    });
+  }
+
+  drawer.addEventListener("click", (e) => {
+    if (e.target === drawer) {
+      drawer.classList.add("hidden");
+      togglePopover(false);
+      return;
+    }
+    if (popover && !popover.classList.contains("hidden") && !popover.contains(e.target) && !settingsBtn?.contains(e.target)) {
+      togglePopover(false);
+    }
+  });
+
   const renderMessages = () => {
-    msgBox.innerHTML = chatHistory
-      .map(
-        (m, idx) => `
-        <div class="asst-msg ${m.role === "user" ? "asst-user" : "asst-bot"}">
-          <div class="asst-bubble">
-            <div style="white-space:pre-wrap;">${esc(m.text)}</div>
-            ${
-              m.executed?.length
-                ? `<div class="asst-chips-row">
-                    ${m.executed.map((ex) => `<span class="badge badge-ok">✓ ${esc(ex)}</span>`).join("")}
-                  </div>`
-                : ""
-            }
-            ${
-              m.citations?.length
-                ? `<div class="asst-citations">
-                    ${m.citations
-                      .map((c) => {
-                        const safe = safeHttpsUrl(c.url);
-                        return safe
-                          ? `<a href="${esc(safe)}" target="_blank" rel="noopener noreferrer">🌐 ${esc(c.title)} ↗</a>`
-                          : "";
-                      })
-                      .join(" • ")}
-                  </div>`
-                : ""
-            }
-            ${
-              m.role === "assistant"
-                ? `<div style="margin-top:0.4rem;">
-                    <button class="chip-btn asst-speak-btn" data-msg-idx="${idx}" type="button">🔊 Listen</button>
-                  </div>`
-                : ""
-            }
+    const hasChat = chatHistory.length > 0;
+    if (welcomeEl) welcomeEl.classList.toggle("hidden", hasChat);
+    msgBox.classList.toggle("hidden", !hasChat);
+    if (homeBtn) homeBtn.classList.toggle("hidden", !hasChat);
+
+    if (!hasChat) {
+      msgBox.innerHTML = "";
+      return;
+    }
+
+    msgBox.innerHTML =
+      `<div class="asst-chat-chips">
+        <button class="chip-btn" data-chip-cmd="Summarize my full workspace status" type="button">Status</button>
+        <button class="chip-btn" data-chip-cmd="Send silent SOS right now" type="button">Silent SOS</button>
+        <button class="chip-btn" data-chip-cmd="Verify SHA-256 audit chain" type="button">Verify Audit</button>
+        <button class="chip-btn" data-chip-cmd="What is Digital Arrest?" type="button">Web: Digital Arrest</button>
+      </div>` +
+      chatHistory
+        .map(
+          (m, idx) => `
+          <div class="asst-msg ${m.role === "user" ? "asst-user" : "asst-bot"}">
+            <div class="asst-bubble">
+              <div style="white-space:pre-wrap;">${esc(m.text)}</div>
+              ${
+                m.executed?.length
+                  ? `<div class="asst-chips-row">
+                      ${m.executed.map((ex) => `<span class="badge badge-ok">✓ ${esc(ex)}</span>`).join("")}
+                    </div>`
+                  : ""
+              }
+              ${
+                m.citations?.length
+                  ? `<div class="asst-citations">
+                      ${m.citations
+                        .map((c) => {
+                          const safe = safeHttpsUrl(c.url);
+                          return safe
+                            ? `<a href="${esc(safe)}" target="_blank" rel="noopener noreferrer">🌐 ${esc(c.title)} ↗</a>`
+                            : "";
+                        })
+                        .join(" • ")}
+                    </div>`
+                  : ""
+              }
+              ${
+                m.role === "assistant"
+                  ? `<div style="margin-top:0.4rem;">
+                      <button class="chip-btn asst-speak-btn" data-msg-idx="${idx}" type="button">▶ Listen</button>
+                    </div>`
+                  : ""
+              }
+            </div>
           </div>
-        </div>
-      `
-      )
-      .join("");
+        `
+        )
+        .join("");
+
     msgBox.scrollTop = msgBox.scrollHeight;
 
     msgBox.querySelectorAll(".asst-speak-btn").forEach((btn) => {
@@ -177,27 +230,41 @@ export function initAssistantWidget(getCtx) {
         speakText(item.text, ctx.lang === "hi" ? "hi-IN" : "en-IN");
       });
     });
+
+    msgBox.querySelectorAll("[data-chip-cmd]").forEach((btn) => {
+      btn.addEventListener("click", () => sendMessage(btn.getAttribute("data-chip-cmd") || ""));
+    });
   };
 
   const openDrawer = () => {
     populateVoices();
+    togglePopover(false);
     renderMessages();
     drawer.classList.remove("hidden");
     inputEl?.focus();
   };
 
   const closeDrawer = () => {
+    togglePopover(false);
     drawer.classList.add("hidden");
   };
 
   if (fab) fab.addEventListener("click", openDrawer);
   if (headerBtn) headerBtn.addEventListener("click", openDrawer);
   if (closeBtn) closeBtn.addEventListener("click", closeDrawer);
+  if (homeBtn) {
+    homeBtn.addEventListener("click", () => {
+      chatHistory = [];
+      togglePopover(false);
+      renderMessages();
+    });
+  }
 
   const sendMessage = async (textOverride = "") => {
     const msg = (textOverride || inputEl.value).trim();
     if (!msg) return;
     if (!textOverride) inputEl.value = "";
+    togglePopover(false);
     chatHistory.push({ role: "user", text: msg, executed: [], citations: [] });
     renderMessages();
 
@@ -266,6 +333,17 @@ export function initAssistantWidget(getCtx) {
   drawer.querySelectorAll("[data-asst-prompt]").forEach((btn) => {
     btn.addEventListener("click", () => {
       sendMessage(btn.getAttribute("data-asst-prompt") || "");
+    });
+  });
+
+  drawer.querySelectorAll("[data-asst-fill]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const pref = btn.getAttribute("data-asst-fill") || "";
+      if (inputEl) {
+        inputEl.value = pref;
+        inputEl.focus();
+      }
+      getCtx().toast("Paste the suspicious SMS or link and press Send!");
     });
   });
 

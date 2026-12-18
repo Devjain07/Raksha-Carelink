@@ -340,7 +340,8 @@ def _build_status_brief(db: Database, bundle: dict[str, Any]) -> str:
 def get_assistant_capabilities() -> dict[str, Any]:
     return {
         "name": "Raksha Mitra",
-        "modes": ["App Action Executor", "Full Feature Expert", "Live Internet Knowledge Search", "Natural Voice Ready"],
+        "cloud_tts": bool(os.environ.get("OPENAI_API_KEY", "").strip()),
+        "modes": ["App Action Executor", "Full Feature Expert", "Live Internet Knowledge Search", "Natural Female Voice"],
         "features_covered": [v["title"] for v in APP_FEATURE_GUIDE.values()],
         "sample_commands": [
             "Summarize my full workspace status",
@@ -355,6 +356,38 @@ def get_assistant_capabilities() -> dict[str, Any]:
             "What is Digital Arrest and how does 1930 work?",
         ],
     }
+
+
+def synthesize_neural_speech(text: str, speed: float = 1.0) -> tuple[bytes, str] | None:
+    """Optionally synthesize studio female AI speech (OpenAI tts-1 nova) when OPENAI_API_KEY is configured."""
+    api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+    clean = str(text or "").strip()[:1200]
+    if not api_key or not clean:
+        return None
+    safe_speed = max(0.75, min(1.3, float(speed or 1.0)))
+    body = json.dumps(
+        {
+            "model": os.environ.get("OPENAI_TTS_MODEL", "tts-1"),
+            "input": clean,
+            "voice": os.environ.get("OPENAI_TTS_VOICE", "nova"),
+            "speed": safe_speed,
+            "response_format": "mp3",
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api.openai.com/v1/audio/speech",
+        data=body,
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8.0) as resp:
+            audio = resp.read()
+            if audio:
+                return audio, "audio/mpeg"
+    except (urllib.error.URLError, ValueError, TimeoutError, OSError):
+        return None
+    return None
 
 
 def handle_assistant_chat(
