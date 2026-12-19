@@ -663,6 +663,7 @@ class SessionTokenManager:
                     "usr": usr,
                     "dn": str(item.get("display_name") or item.get("dn") or usr)[:60],
                     "col": str(item.get("avatar_color") or item.get("col") or "#163b84")[:16],
+                    "cat": str(item.get("account_category") or item.get("cat") or "personal")[:20],
                     "t2": bool(item.get("totp_enabled") if "totp_enabled" in item else item.get("t2")),
                     "lu": str(item.get("last_login_at") or item.get("lu") or "")[:32],
                 }
@@ -697,6 +698,7 @@ class SessionTokenManager:
                     "username": str(i.get("usr", "")).strip().lower(),
                     "display_name": str(i.get("dn", "")),
                     "avatar_color": str(i.get("col", "#163b84")),
+                    "account_category": str(i.get("cat", "personal")),
                     "totp_enabled": bool(i.get("t2")),
                     "last_login_at": str(i.get("lu", "")),
                 }

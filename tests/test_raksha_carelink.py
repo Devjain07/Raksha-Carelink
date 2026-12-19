@@ -1855,6 +1855,73 @@ class RakshaCareLinkSecurityAndApiTests(unittest.TestCase):
             srv.server_close()
             tmp.cleanup()
 
+    def test_categorized_profiles_persistence_and_updates(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        srv = create_server(host="127.0.0.1", port=0, db_path=Path(tmp.name) / "cats.db", public_dir=PUBLIC_DIR, quarantine_threshold=30)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            cj = http.cookiejar.CookieJar()
+            op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+            with op.open(f"http://127.0.0.1:{srv.server_port}/api/security/csrf", timeout=5) as r:
+                tok = json.loads(r.read().decode("utf-8"))["csrf_token"]
+
+            def call(path: str, method: str = "GET", payload: object | None = None) -> tuple[int, dict[str, Any]]:
+                hdrs: dict[str, str] = {}
+                data = None
+                if payload is not None:
+                    data = json.dumps(payload).encode("utf-8")
+                    hdrs["Content-Type"] = "application/json"
+                if method == "POST":
+                    hdrs["X-CSRF-Token"] = tok
+                req = urllib.request.Request(f"http://127.0.0.1:{srv.server_port}{path}", data=data, headers=hdrs, method=method)
+                try:
+                    with op.open(req, timeout=5) as resp:
+                        raw = resp.read()
+                        return resp.status, (json.loads(raw.decode("utf-8")) if raw else {})
+                except urllib.error.HTTPError as err:
+                    raw = err.read()
+                    err.close()
+                    return err.code, (json.loads(raw.decode("utf-8")) if raw else {})
+
+            # Unauthenticated category switch rejected
+            st0, _ = call("/api/auth/profile-category", "POST", {"account_category": "caregiver"})
+            self.assertEqual(st0, 401)
+
+            st_reg, reg = call(
+                "/api/auth/register",
+                "POST",
+                {
+                    "username": "kamla.elder",
+                    "password": "KamlaStrong2026!",
+                    "full_name": "Kamla Devi",
+                    "account_category": "senior",
+                },
+            )
+            self.assertEqual(st_reg, 201)
+            self.assertEqual(reg["user"]["account_category"], "senior")
+            meta_path = Path(reg["storage_folder"]) / "account_meta.json"
+            self.assertEqual(json.loads(meta_path.read_text(encoding="utf-8"))["account_category"], "senior")
+
+            _, rmb1 = call("/api/auth/remembered")
+            self.assertEqual(rmb1["profiles"][0]["account_category"], "senior")
+
+            # Re-categorize to clinician (and unknown category normalizes to personal)
+            st_up, up = call("/api/auth/profile-category", "POST", {"account_category": "clinician"})
+            self.assertEqual(st_up, 200)
+            self.assertEqual(up["user"]["account_category"], "clinician")
+            self.assertEqual(json.loads(meta_path.read_text(encoding="utf-8"))["account_category"], "clinician")
+            _, rmb2 = call("/api/auth/remembered")
+            self.assertEqual(rmb2["profiles"][0]["account_category"], "clinician")
+
+            st_fb, fb = call("/api/auth/profile-category", "POST", {"account_category": "unknown_role"})
+            self.assertEqual(st_fb, 200)
+            self.assertEqual(fb["user"]["account_category"], "personal")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            tmp.cleanup()
+
 
 class VercelServerlessConfigTests(unittest.TestCase):
     def test_vercel_json_and_bare_serverless_handler(self) -> None:

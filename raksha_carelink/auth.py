@@ -29,7 +29,13 @@ from .security import (
 
 RESERVED_USERNAMES = {"admin", "root", "system", "demo", "demo-india", "support", "raksha", "null", "undefined"}
 USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{2,29}$")
+PROFILE_CATEGORIES = ("senior", "caregiver", "clinician", "personal", "emergency_ice")
 _AVATAR_PALETTE = ("#163b84", "#0f766e", "#3730a3", "#9f1239", "#b45309", "#0369a1")
+
+
+def normalize_profile_category(raw: str | None) -> str:
+    clean = str(raw or "").strip().lower().replace("-", "_").replace(" ", "_")
+    return clean if clean in PROFILE_CATEGORIES else "personal"
 
 
 def _avatar_color(username: str) -> str:
@@ -148,6 +154,7 @@ class AuthRegistry:
                     totp_last_step INTEGER NOT NULL DEFAULT -1,
                     totp_failed_attempts INTEGER NOT NULL DEFAULT 0,
                     totp_locked_until TEXT NOT NULL DEFAULT '',
+                    account_category TEXT NOT NULL DEFAULT 'personal',
                     created_at TEXT NOT NULL,
                     last_login_at TEXT NOT NULL DEFAULT ''
                 );
@@ -161,6 +168,7 @@ class AuthRegistry:
                 ("totp_last_step", "INTEGER NOT NULL DEFAULT -1"),
                 ("totp_failed_attempts", "INTEGER NOT NULL DEFAULT 0"),
                 ("totp_locked_until", "TEXT NOT NULL DEFAULT ''"),
+                ("account_category", "TEXT NOT NULL DEFAULT 'personal'"),
             ]
             for col_name, col_def in migrations:
                 if col_name not in cols:
@@ -172,6 +180,7 @@ class AuthRegistry:
 
     def _public_user(self, row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
         clean_usr = str(row["username"])
+        raw_cat = row["account_category"] if "account_category" in row.keys() else "personal"
         return {
             "id": int(row["id"]),
             "username": clean_usr,
@@ -179,6 +188,7 @@ class AuthRegistry:
             "space_id": str(row["space_id"]),
             "token_version": int(row["token_version"]),
             "totp_enabled": bool(int(row["totp_enabled"] or 0)),
+            "account_category": normalize_profile_category(raw_cat),
             "avatar_color": _avatar_color(clean_usr),
             "storage_folder": str(self.get_user_folder(clean_usr)),
             "created_at": str(row["created_at"]),
@@ -232,6 +242,7 @@ class AuthRegistry:
         meta = {
             "username": acct["username"],
             "display_name": acct["display_name"],
+            "account_category": acct["account_category"],
             "avatar_color": acct["avatar_color"],
             "totp_enabled": acct["totp_enabled"],
             "folder_path": str(folder),
@@ -283,6 +294,16 @@ class AuthRegistry:
         except ValueError:
             return None
 
+    def update_account_category(self, user_id: int, account_category: str) -> tuple[bool, str, int, dict[str, Any]]:
+        clean_cat = normalize_profile_category(account_category)
+        with self.connect(sync_cloud=True) as conn:
+            row = conn.execute("SELECT id FROM user_accounts WHERE id = ?", (int(user_id),)).fetchone()
+            if row is None:
+                return False, "Account not found.", 404, {}
+            conn.execute("UPDATE user_accounts SET account_category = ? WHERE id = ?", (clean_cat, int(user_id)))
+            updated = conn.execute("SELECT * FROM user_accounts WHERE id = ?", (int(user_id),)).fetchone()
+            return True, f"Profile category updated to {clean_cat}.", 200, {"user": self._public_user(updated)}
+
     def is_protected_space(self, space_id: str) -> bool:
         clean = str(space_id or "").strip().upper()
         if clean.startswith("USR-"):
@@ -299,6 +320,7 @@ class AuthRegistry:
         default_db: Database,
         profile_seed: dict[str, Any] | None = None,
         cipher: VaultCipher | None = None,
+        account_category: str = "personal",
     ) -> tuple[bool, str, int, dict[str, Any]]:
         clean_user = str(username or "").strip().lower()
         if not USERNAME_RE.fullmatch(clean_user) or clean_user in RESERVED_USERNAMES:
@@ -309,6 +331,7 @@ class AuthRegistry:
             return False, pw_msg, 400, {}
 
         clean_name = str(display_name or "").strip() or clean_user
+        clean_cat = normalize_profile_category(account_category)
         now = utc_now_iso()
         space_id = f"USR-{secrets.token_hex(6).upper()}"
         pw_salt, pw_hash = hash_password(password)
@@ -325,10 +348,11 @@ class AuthRegistry:
                 """
                 INSERT INTO user_accounts (
                     username, display_name, space_id, pw_salt, pw_hash,
-                    recovery_salt, recovery_hash, token_version, failed_logins, locked_until, created_at, last_login_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, '', ?, ?)
+                    recovery_salt, recovery_hash, token_version, failed_logins, locked_until,
+                    account_category, created_at, last_login_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, '', ?, ?, ?)
                 """,
-                (clean_user, clean_name[:80], space_id, pw_salt, pw_hash, rec_salt, rec_hash, now, now),
+                (clean_user, clean_name[:80], space_id, pw_salt, pw_hash, rec_salt, rec_hash, clean_cat, now, now),
             )
             user_id = int(cur.lastrowid)
             if cipher is not None:

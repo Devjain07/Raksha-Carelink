@@ -172,9 +172,10 @@
         <form id="auth-pane-login" class="card" style="margin:0;padding:1.05rem;" autocomplete="on">
           <div id="auth-saved-wrap" class="hidden" style="margin-bottom:0.9rem;">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;margin-bottom:0.45rem;flex-wrap:wrap;">
-              <strong style="font-size:0.88rem;color:var(--primary);">Saved Profiles on This Device — Click to Unlock With Password + 2FA</strong>
+              <strong style="font-size:0.88rem;color:var(--primary);">Categorized Saved Profiles — Click a Profile &amp; Unlock</strong>
               <button id="btn-auth-use-another" class="btn btn-outline" style="padding:0.24rem 0.65rem;font-size:0.78rem;min-height:30px;" type="button">Use Another Account</button>
             </div>
+            <div id="auth-cat-filters" class="auth-cat-filters" role="tablist" aria-label="Filter saved profiles by category"></div>
             <div id="auth-saved-list" class="auth-saved-grid"></div>
           </div>
 
@@ -228,7 +229,11 @@
         </form>
 
         <form id="auth-pane-register" class="card hidden" style="margin:0;padding:1.05rem;" autocomplete="on">
-          <h3 class="card-title" style="margin-bottom:0.55rem;">Create New Private Profile (Saved to Permanent Folder)</h3>
+          <h3 class="card-title" style="margin-bottom:0.35rem;">Create New Private Profile (Categorized &amp; Saved Permanently)</h3>
+          <div style="margin-bottom:0.5rem;">
+            <div class="muted" style="font-size:0.8rem;font-weight:800;">1. Choose Profile Category (organizes accounts neatly):</div>
+            <div id="auth-reg-cat-picker" class="auth-cat-picker"></div>
+          </div>
           <div class="grid-2" style="gap:0.55rem;">
             <input id="auth-reg-user" name="username" class="input" autocomplete="username" placeholder="Choose Username (3-30 chars, a-z, 0-9)" />
             <input id="auth-reg-name" class="input" placeholder="Your Full Name (e.g. Meera Sharma)" />
@@ -265,9 +270,26 @@
       </div>
 
       <div id="auth-signed-in-panel" class="hidden">
-        <div class="alert-banner ok">
-          <strong>SIGNED IN TO ISOLATED PERSONAL VAULT</strong>
-          <div id="auth-user-summary" style="margin-top:0.25rem;"></div>
+        <div class="auth-profile-hero-banner">
+          <div style="display:flex;align-items:center;gap:0.85rem;min-width:0;">
+            <div id="auth-hero-avatar" class="auth-avatar"></div>
+            <div>
+              <div style="display:flex;align-items:center;gap:0.45rem;flex-wrap:wrap;">
+                <strong id="auth-hero-name" style="font-size:1.15rem;"></strong>
+                <span id="auth-hero-cat-pill" class="auth-cat-badge"></span>
+              </div>
+              <div id="auth-user-summary" style="font-size:0.82rem;opacity:0.92;margin-top:0.2rem;"></div>
+            </div>
+          </div>
+          <div class="form-inline" style="gap:0.4rem;">
+            <button id="btn-auth-goto-vault" class="btn btn-outline" style="padding:0.35rem 0.7rem;min-height:34px;font-size:0.8rem;" type="button">Confidential Docs</button>
+            <button id="btn-auth-goto-ice" class="btn btn-outline" style="padding:0.35rem 0.7rem;min-height:34px;font-size:0.8rem;" type="button">Offline ICE Card</button>
+          </div>
+        </div>
+
+        <div class="card" style="margin:0.65rem 0;padding:0.85rem 1rem;background:var(--surface-alt);">
+          <div style="font-weight:800;font-size:0.86rem;color:var(--primary);">Profile Category (Click to Re-Categorize Anytime)</div>
+          <div id="auth-signed-cat-picker" class="auth-cat-picker"></div>
         </div>
 
         <div class="auth-perm-box">

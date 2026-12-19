@@ -359,6 +359,7 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
                 {
                     "username": acct["username"],
                     "display_name": acct["display_name"],
+                    "account_category": acct["account_category"],
                     "avatar_color": acct["avatar_color"],
                     "totp_enabled": acct["totp_enabled"],
                     "has_remembered_password": self._verify_trusted_password_claim(acct["username"]),
@@ -920,6 +921,7 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
                     "caregiver_phone": body.get("caregiver_phone"),
                 },
                 cipher=self.vault_cipher,
+                account_category=str(body.get("account_category", "personal")),
             )
             if not ok:
                 self._send_json(code, {"error": msg})
@@ -1101,6 +1103,26 @@ class RakshaCareLinkHandler(BaseHTTPRequestHandler):
                 HTTPStatus.OK,
                 {"profiles": remaining},
                 extra_headers={"Set-Cookie": cookies_out} if cookies_out else None,
+            )
+            return
+
+        if path == "/api/auth/profile-category":
+            sess = self._current_session()
+            if not sess:
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Sign in first to update your profile category."})
+                return
+            ok, msg, code, out = self.auth.update_account_category(int(sess["uid"]), str(body.get("account_category", "personal")))
+            if not ok:
+                self._send_json(code, {"error": msg})
+                return
+            user_db = get_database_for_space(str(sess["spc"]), self.db)
+            self.auth.sync_permanent_profile_folder(str(sess["usr"]), user_db=user_db, cipher=self.vault_cipher)
+            self.db.log_audit("AUTH_GUARD", "UPDATE_PROFILE_CATEGORY", str(sess["usr"]), ip, out["user"]["account_category"])
+            rmb_hdr = self._remembered_cookie_header(user=out["user"], remember=True, only_if_present=True)
+            self._send_json(
+                HTTPStatus.OK,
+                {"ok": True, "message": msg, "user": out["user"]},
+                extra_headers={"Set-Cookie": rmb_hdr} if rmb_hdr else None,
             )
             return
 

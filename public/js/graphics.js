@@ -73,6 +73,18 @@ export function heroEcosystemSvg() {
   `;
 }
 
+export function spotlightIconSvg(kind) {
+  const map = {
+    vault_2fa: `<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/><circle cx="12" cy="16" r="1.4" fill="currentColor"/></svg>`,
+    scam_web: `<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 3.5v6c0 5.2-3.5 8.8-8 10.5-4.5-1.7-8-5.3-8-10.5v-6L12 3z"/><path d="M9 12l2 2 4-4"/></svg>`,
+    sos_cover: `<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16.5v.5"/></svg>`,
+    docs_vault: `<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H7a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7z"/><path d="M14 2v5h5"/><path d="M9 14h6M9 17h4"/></svg>`,
+    hospital_er: `<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M12 8v8M8 12h8"/></svg>`,
+    ice_ai: `<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10.5" r="2"/><path d="M5.5 16c.8-2 2.1-2.8 3.5-2.8s2.7.8 3.5 2.8"/><path d="M15 9h3M15 13h3M15 16h2"/></svg>`,
+  };
+  return map[kind] || map.scam_web;
+}
+
 export function pillarIconSvg(kind) {
   const map = {
     scam: {
